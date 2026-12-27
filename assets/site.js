@@ -178,8 +178,8 @@
   });
 
   // ---------- endereço oficial ----------
-  // Aberta em outro endereço, ou dentro de outro site (iframe), a página perde a doação e o
-  // link da administração, e mostra um aviso com o link certo.
+  // Aberta em outro endereço, ou dentro de outro site (iframe), a página perde a doação e
+  // mostra um aviso com o link certo.
   function nomeDoSite(host) {
     return String(host || '').toLowerCase().replace(/^www\./, '').replace(/\.$/, '');
   }
@@ -194,7 +194,7 @@
   var bloqueado = emCopia || emMoldura;
 
   if (bloqueado) {
-    cada('#janela-doar, [data-abrir-doacao], [data-barra-fixa], .painel-minimo, noscript, [data-adm]', document, function (el) {
+    cada('#janela-doar, [data-abrir-doacao], [data-barra-fixa], .painel-minimo, noscript', document, function (el) {
       if (el.parentNode) el.parentNode.removeChild(el);
     });
     var alerta = criar('div', 'alerta-copia');

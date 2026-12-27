@@ -685,8 +685,8 @@
 
   // ================================================================ telas de entrada
 
-  // Quem chega pelo menu do site pode ter vindo só para doar.
-  const soParaQuemCuida = () => h('p.pn-visita', null, icone('coracao'), h('span', null, 'Esta página é só para quem cuida do site. ', h('a', { href: '../' }, 'Quer doar? Veja as vaquinhas.')));
+  // Nenhuma página do site leva até aqui: o cliente precisa ter este endereço guardado.
+  const ENDERECO_DO_PAINEL = location.origin + location.pathname.replace(/index\.html$/, '');
 
   function verDesligado() {
     return h('section.pn-porta', null, caixaIcone('info'), titulo('O painel ainda não está ligado'),
@@ -696,8 +696,8 @@
 
   function verCopia() {
     return h('section.pn-porta', null, caixaIcone('alerta', 'pn-caixa-alerta'), titulo('Este não é o painel verdadeiro'),
-      h('p', null, 'Não digite a sua chave nem a sua senha aqui. Feche esta página e abra o painel pelo endereço do seu site.'),
-      OFICIAL && h('p', null, h('a', { href: OFICIAL + 'painel/', target: '_top', rel: 'noopener' }, OFICIAL.replace('https://', '') + 'painel')));
+      h('p', null, 'Não digite a sua chave nem a sua senha aqui. Feche esta página e abra o painel pelo endereço que você guardou.'),
+      OFICIAL && h('p', null, 'O site verdadeiro é ', h('a', { href: OFICIAL, target: '_top', rel: 'noopener' }, OFICIAL.replace(/^https:\/\/|\/$/g, '')), '.'));
   }
 
   function verChaveVencida() {
@@ -747,7 +747,7 @@
 
   function verPrimeiroAcesso() {
     let segredo = null;
-    const iphone = (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) && !navigator.standalone;
+    const daApple = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     const chave = campo('Chave do GitHub', { placeholder: 'github_pat_…', spellcheck: 'false', autocapitalize: 'off', dica: 'Cole aqui o código que você copiou.' });
     const senha = campo('Senha do painel', { type: 'password', autocomplete: 'new-password', dica: 'Pelo menos 8 letras ou números. Três palavras que só você sabe funcionam bem.' });
     const repetir = campo('Repita a senha', { type: 'password', autocomplete: 'new-password' });
@@ -796,9 +796,10 @@
       });
     }
 
-    return h('section.pn-porta.pn-porta-larga', null, soParaQuemCuida(), caixaIcone('chave'), titulo('Ligar este aparelho ao site'),
+    return h('section.pn-porta.pn-porta-larga', null, caixaIcone('chave'), titulo('Ligar este aparelho ao site'),
       h('p', null, 'Só precisa fazer isto uma vez em cada celular ou computador.'),
-      iphone && h('div.pn-nota', null, icone('info'), h('p', null, frase('**No iPhone, comece por aqui:** toque em Compartilhar e em **Adicionar à Tela de Início**. Depois abra o painel pelo ícone novo e faça os passos por lá. Sem isso, o iPhone apaga a sua chave quando você passa uns dias sem entrar.'))),
+      !daApple && h('p', null, 'Salve esta página nos favoritos: o site não tem botão para o painel.'),
+      daApple && !navigator.standalone && h('div.pn-nota', null, icone('info'), h('p', null, frase('**No iPhone, comece por aqui:** toque em Compartilhar e em **Adicionar à Tela de Início**. Depois abra o painel pelo ícone novo e faça os passos por lá. Sem isso, o iPhone apaga a sua chave quando você passa uns dias sem entrar.'))),
       h('ol.pn-passos', null,
         passo(1, 'Crie a chave no GitHub',
           h('p', null, 'A chave é um código comprido que deixa este painel mexer só no seu site.'),
@@ -855,7 +856,7 @@
       });
     }
 
-    return h('section.pn-porta', null, soParaQuemCuida(), caixaIcone('cadeado'), titulo('Entrar no painel'),
+    return h('section.pn-porta', null, caixaIcone('cadeado'), titulo('Entrar no painel'),
       h('p', null, `Aqui você cuida das vaquinhas do site ${NOME}.`),
       h('form', { novalidate: true, onsubmit: entrar }, h('input', { type: 'text', autocomplete: 'username', value: `Painel ${NOME}`, hidden: true, tabindex: '-1' }),
         senha.el, h('div.pn-botoes', null, botao('Entrar', { type: 'submit', classe: 'botao-cheio botao-grande' }))),
@@ -1860,7 +1861,10 @@
         h('ol.pn-lista', null, h('li', null, 'Entre no GitHub e apague a chave do painel. ', h('a', { href: CHAVES_CRIADAS, target: '_blank', rel: 'noopener' }, 'Abrir a lista de chaves')),
           h('li', null, 'Troque a senha do GitHub e confira se a verificação em duas etapas está ligada.'),
           h('li', null, 'Abra o painel no aparelho novo, faça o primeiro acesso e olhe o Histórico: se tiver mudança que não é sua, volte para a versão de antes.'))),
-      pergunta('Quero usar em outro celular ou computador', 'Abra este mesmo endereço no outro aparelho e faça o primeiro acesso nele, com outra chave. Cada aparelho tem a sua chave e a sua senha.'),
+      pergunta('Quero usar em outro celular ou computador',
+        'O site não mostra o painel para ninguém: ele só abre por este endereço. Mande para o outro aparelho e faça o primeiro acesso lá, com outra chave. Cada aparelho tem a sua chave e a sua senha.',
+        h('p', null, h('code.pn-chave', null, ENDERECO_DO_PAINEL.replace(/^https?:\/\/|\/$/g, ''))),
+        h('div.pn-botoes', null, h('button.botao.botao-fantasma', { type: 'button', onclick: (ev) => V.copiar(ENDERECO_DO_PAINEL, ev.currentTarget, 'Endereço copiado!') }, icone('copiar'), h('span', null, 'Copiar o endereço')))),
       pergunta('Cuidado com golpes',
         'O banco, a InfinitePay, o GitHub e quem fez o site **nunca** pedem a sua chave, a senha do painel ou o código de duas etapas. Quem pedir está tentando roubar o site.',
         'Se alguém mandar mensagem pedindo para trocar a chave PIX ou a conta de uma vaquinha, ligue para a pessoa antes. O WhatsApp dela pode ter sido clonado.'),

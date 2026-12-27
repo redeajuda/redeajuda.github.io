@@ -53,8 +53,6 @@
 .pn-porta p { color: var(--tinta-2); }
 .pn-porta strong { color: var(--tinta); }
 .pn-caixa-alerta { background: var(--ambar-100); color: var(--ambar-texto); }
-.pn-visita { display: flex; gap: 10px; margin: 0 0 24px; padding: 11px 14px; border-radius: 12px; background: var(--areia-50); font-size: .92rem; line-height: 1.5; }
-.pn-visita .icone { flex: none; width: 19px; height: 19px; margin-top: 2px; color: var(--verde-600); }
 .pn-passos { list-style: none; margin: 26px 0; padding: 0; }
 .pn-passo { position: relative; display: flex; gap: 16px; padding-bottom: 30px; }
 .pn-passo:last-child { padding-bottom: 0; }

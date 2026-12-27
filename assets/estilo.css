@@ -273,22 +273,6 @@ button { -webkit-tap-highlight-color: transparent; }
 .marca span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .topo-nav { display: none; }
 .topo .botao { margin-left: auto; flex: none; }
-.topo-adm {
-  display: inline-flex; align-items: center; justify-content: center; gap: 7px; flex: none;
-  width: 44px; height: 44px; margin-left: auto; border-radius: 999px;
-  color: var(--tinta-2); font-size: .95rem; font-weight: 550; text-decoration: none;
-  transition: background-color .2s, color .2s;
-}
-.topo-adm:hover { background: var(--areia-100); color: var(--tinta); }
-.topo-adm .icone { width: 24px; height: 24px; }
-.topo .topo-adm + .botao { margin-left: -8px; }
-@media (max-width: 979px) {
-  .topo-adm span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-}
-@media (max-width: 359px) {   /* não cabe ao lado do botão de doar: fica o link do rodapé */
-  .topo-adm:not(:last-child) { display: none; }
-  .topo .topo-adm + .botao { margin-left: auto; }
-}
 .so-estreito { display: none; }
 @media (max-width: 479px) {
   .topo .so-largo { display: none; }
@@ -307,12 +291,7 @@ button { -webkit-tap-highlight-color: transparent; }
     transition: background-color .2s, color .2s;
   }
   .topo-nav a:hover { background: var(--areia-100); color: var(--tinta); }
-  .topo-adm { margin-left: -14px; }
-  .topo .botao, .topo .topo-adm + .botao { margin-left: 0; }
-}
-@media (min-width: 980px) {
-  .topo-adm { width: auto; padding: 0 14px; }
-  .topo-adm .icone { width: 19px; height: 19px; }
+  .topo .botao { margin-left: 0; }
 }
 
 .faixa-exemplo { background: var(--ambar-100); color: var(--ambar-texto); border-bottom: 1px solid #f1d9a0; }
