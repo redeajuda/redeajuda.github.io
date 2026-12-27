@@ -304,7 +304,7 @@ button { -webkit-tap-highlight-color: transparent; }
 /* ---------------------------------------------------------------- página inicial */
 
 .hero {
-  position: relative; overflow: hidden;
+  position: relative; overflow-x: clip;   /* só dos lados: embaixo, a sombra do cartão passa da borda */
   padding: clamp(36px, 7vw, 96px) 0 clamp(8px, 2vw, 16px);
   background:
     linear-gradient(to bottom, rgb(251 248 243 / 0) 70%, var(--areia-50)),
@@ -445,24 +445,6 @@ button { -webkit-tap-highlight-color: transparent; }
   background: var(--branco); border: 1px dashed var(--areia-300); border-radius: var(--raio-l);
 }
 .vazio-cartao p { margin: 0; color: var(--tinta-2); }
-
-/* como funciona */
-.passos {
-  list-style: none; margin: 0; padding: 0; counter-reset: passo;
-  display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
-}
-.passos li {
-  position: relative; counter-increment: passo; padding: 26px 24px 24px;
-  background: var(--branco); border: 1px solid var(--areia-200); border-radius: var(--raio-l);
-}
-.passos li::before {
-  content: counter(passo, decimal-leading-zero);
-  position: absolute; top: 18px; right: 22px;
-  font-family: var(--fonte-titulo); font-size: 2.4rem; font-weight: 700; line-height: 1;
-  color: var(--verde-100);
-}
-.passos h3 { margin: 18px 0 6px; font-size: 1.18rem; }
-.passos p { margin: 0; color: var(--tinta-2); font-size: .96rem; line-height: 1.55; }
 
 /* novidades e comprovantes: leva para o Instagram */
 .acompanhe {
