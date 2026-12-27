@@ -1,0 +1,26 @@
+{
+  "site": {
+    "nome": "Rede de Ajuda",
+    "chamada": "Ajude *quem precisa* com uma doação.",
+    "slogan": "Escolha uma vaquinha, doe pelo celular e acompanhe até a meta.",
+    "instagram": "",
+    "whatsapp": "",
+    "facebook": "",
+    "email": "",
+    "responsavel": "",
+    "url": "https://aaraonsouza-max.github.io",
+    "hsts_preload": false,
+    "doacao_minima": 20,
+    "valores_sugeridos": [
+      20,
+      30,
+      50,
+      100,
+      150,
+      200
+    ],
+    "meta_pixel": "",
+    "meta_verificacao": ""
+  },
+  "campanhas": []
+}
