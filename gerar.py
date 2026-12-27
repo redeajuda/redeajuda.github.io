@@ -1257,7 +1257,7 @@ def pagina_privacidade(site):
   <div class="texto-simples-dentro">
     <a class="voltar" href="index.html">{icone('voltar')}<span>Página inicial</span></a>
     <h1>Privacidade</h1>
-    <p class="resumo">O que acontece com os seus dados quando você visita {e(site['nome'])} e doa para uma campanha.</p>
+    <p class="resumo">O que acontece com os seus dados quando você visita o site {e(site['nome'])} e doa para uma campanha.</p>
     <section class="bloco" aria-labelledby="t-dados">
       <h2 id="t-dados">{caixa_icone('escudo')}O site não guarda dados seus</h2>
       <p>Para doar não há cadastro, login nem formulário. {pagamento}</p>
@@ -1274,7 +1274,7 @@ def pagina_privacidade(site):
     return pagina(
         site=site,
         titulo=f"Privacidade · {site['nome']}",
-        descricao=f"Como {site['nome']} trata os seus dados.",
+        descricao=f"Como o site {site['nome']} trata os seus dados.",
         prefixo=prefixo,
         corpo=corpo,
         url=endereco_absoluto(site, "privacidade.html"),

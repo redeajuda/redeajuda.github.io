@@ -1,6 +1,6 @@
-# Rede de Ajuda
+# Rede Ajuda
 
-Site: https://rededeajuda.github.io
+Site: https://redeajuda.github.io
 
 Este repositório é o site. Cada mudança nas vaquinhas é conferida e publicada sozinha.
 
