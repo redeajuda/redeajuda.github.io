@@ -22,7 +22,7 @@ concurrency:
 env:
   # Impressão digital de tudo o que está no repositório, menos os dados e as fotos das vaquinhas e este arquivo.
   # Se alguém mudar uma linha do programa por outro caminho, nada é publicado.
-  PROGRAMA: "3d61963d8b1ce4e649973aa85a984a1900ce61d6fde38f4bf601859c650212c9"
+  PROGRAMA: "525b590dd0802181841793e31f9f0e0b1292975d3cc2bcf6db324eb839b61bfb"
   DADOS: '^100644 blob [0-9a-f]{40}\t(dados/campanhas\.json|img/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+\.(?i:jpe?g|png|webp)|\.github/workflows/publicar\.yml)$'
 
 jobs:
