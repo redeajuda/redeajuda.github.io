@@ -13,9 +13,9 @@ Uso, dentro desta pasta:   python gerar.py      (no Linux: python3 gerar.py)
 Cria:
   publicar/             o site pronto para ir ao ar. SÓ esta pasta sobe para a hospedagem:
                         index.html, privacidade.html, 404.html, c/<id>/index.html,
-                        painel/ (onde o cliente cuida das vaquinhas), assets/, img/ (fotos
-                        sem os dados escondidos), _headers (cabeçalhos de segurança),
-                        robots.txt, sitemap.xml e .well-known/security.txt
+                        o painel do cliente (PASTA_DO_PAINEL), assets/, img/ (fotos sem os
+                        dados escondidos), _headers (cabeçalhos de segurança), robots.txt,
+                        sitemap.xml e .well-known/security.txt
   anuncios/             kit de anúncios da Meta (só para você): anuncios/index.html, e em
                         anuncios/<id>/ as imagens de cada formato e os textos
 
@@ -44,6 +44,10 @@ DADOS = RAIZ / "dados" / "campanhas.json"
 TRAVA_PIX = RAIZ / "dados" / "chaves-pix-conferidas.json"
 PASTA_PUBLICAR = RAIZ / "publicar"
 PASTA_ANUNCIOS = RAIZ / "anuncios"
+# Onde fica o painel do cliente. Nenhuma página do site leva até ele: só abre para quem tem este endereço. Isso evita
+# curiosos, mas não é a proteção, porque o repositório é público. O que protege é a chave do GitHub: sem ela, o painel
+# não mostra nem muda nada.
+PASTA_DO_PAINEL = "painel-3x7rpr"
 VERSOES_ANUNCIOS = PASTA_ANUNCIOS / ".versoes.json"
 RENDERIZADOR = RAIZ / "ferramentas" / "criativos.mjs"
 VERSAO_RENDERIZADOR = "1"
@@ -510,14 +514,12 @@ def menu(site, prefixo):
 
 
 def topo(site, prefixo, cta):
-    # O link da administração pode ficar à vista: sem a chave de acesso, o painel não mostra nem muda nada.
     return f"""<header class="topo">
   <div class="topo-dentro">
     <a class="marca" href="{prefixo}index.html"><img src="{prefixo}img/icone.svg" alt="" width="36" height="36"><span>{e(site['nome'])}</span></a>
     <nav class="topo-nav" aria-label="Principal">
       {menu(site, prefixo)}
     </nav>
-    <a class="topo-adm" data-adm href="{prefixo}painel/index.html" rel="nofollow">{icone('usuario')}<span>Administração</span></a>
     {cta}
   </div>
 </header>"""
@@ -553,7 +555,6 @@ def rodape(site, prefixo, como=None):
       {menu(site, prefixo)}
       <a href="{prefixo}privacidade.html">Privacidade</a>
       {permissao}
-      <a data-adm href="{prefixo}painel/index.html" rel="nofollow">Administração</a>
     </nav>
     {fale}
   </div>
@@ -1315,8 +1316,8 @@ def pagina_404(site):
 # ---------------------------------------------------------------- painel do cliente
 
 def pagina_painel(site):
-    """Onde o cliente cuida das vaquinhas. Aqui vai só a moldura, igual para qualquer visita: sem a chave do
-    GitHub de quem cuida do site, ela não mostra nem muda nada. O resto é feito por assets/painel.js."""
+    """Onde o cliente cuida das vaquinhas (PASTA_DO_PAINEL). Aqui vai só a moldura, igual para qualquer visita: sem a
+    chave do GitHub de quem cuida do site, ela não mostra nem muda nada. O resto é feito por assets/painel.js."""
     prefixo = "../"
     versao = lambda nome: VERSAO.get(nome, "1")
     figuras = "".join(f'<symbol id="i-{nome}" viewBox="0 0 24 24">{desenho}</symbol>' for nome, desenho in ICONES.items())
@@ -2338,7 +2339,7 @@ def cabecalhos_http(site):
         "  Content-Security-Policy: sandbox",
         "",
         "# O painel é o único que conversa com o GitHub, e o navegador não guarda cópia dele.",
-        "/painel/*",
+        f"/{PASTA_DO_PAINEL}/*",
         "  ! Content-Security-Policy",
         f"  Content-Security-Policy: {politica(site, cabecalho=True, do_painel=True)}",
         "  Cache-Control: no-store",
@@ -2446,7 +2447,7 @@ def montar_publicar(site, campanhas):
     gravar("index.html", pagina_inicial(site, campanhas))
     gravar("privacidade.html", pagina_privacidade(site))
     gravar("404.html", pagina_404(site))
-    gravar("painel/index.html", pagina_painel(site))
+    gravar(f"{PASTA_DO_PAINEL}/index.html", pagina_painel(site))
     gravar("_headers", cabecalhos_http(site))
     gravar("robots.txt", robots_txt(site))
     if endereco_oficial(site):
