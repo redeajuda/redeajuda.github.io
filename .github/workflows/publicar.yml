@@ -1,0 +1,122 @@
+# Publica o site a cada mudança e, uma vez por dia, confere o que está no ar.
+#
+# Este arquivo é preparado por ferramentas/publicar_github.py, que preenche PROGRAMA. Não edite à mão no GitHub.
+# A chave do painel não consegue mudar este arquivo nem dar a confirmação: só a conta do GitHub consegue.
+name: Site
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 9 * * *" # 6h23 no horário de Brasília
+  workflow_dispatch:
+
+# Cada tarefa recebe só a permissão de que precisa.
+permissions: {}
+
+# Uma mudança nova toma o lugar da que ainda não foi ao ar.
+concurrency:
+  group: ${{ github.event_name == 'schedule' && 'vigia' || 'publicar' }}
+  cancel-in-progress: true
+
+env:
+  # Impressão digital de tudo o que está no repositório, menos os dados e as fotos das vaquinhas e este arquivo.
+  # Se alguém mudar uma linha do programa por outro caminho, nada é publicado.
+  PROGRAMA: "3d61963d8b1ce4e649973aa85a984a1900ce61d6fde38f4bf601859c650212c9"
+  DADOS: '^100644 blob [0-9a-f]{40}\t(dados/campanhas\.json|img/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+\.(?i:jpe?g|png|webp)|\.github/workflows/publicar\.yml)$'
+
+jobs:
+  montar:
+    name: Conferir e montar
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      deployments: read
+      actions: read
+      pages: read
+    outputs:
+      aprovar: ${{ steps.site.outputs.aprovar }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: O programa é o que foi enviado?
+        run: |
+          atual=$(git ls-tree -r HEAD | LC_ALL=C grep -vP "$DADOS" | sha256sum | cut -d' ' -f1)
+          if [ "$atual" != "$PROGRAMA" ]; then
+            echo "::error title=Corrigir::Alguém mudou o programa do site por fora. Por segurança, nada foi publicado. Avise quem fez o site."
+            exit 1
+          fi
+      - name: Conferir os dados e gerar o site
+        id: site
+        run: python3 ferramentas/no_github.py montar
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: publicar
+          include-hidden-files: true
+
+  confirmar:
+    name: Confirmar
+    needs: montar
+    if: needs.montar.outputs.aprovar == 'sim'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    environment: aprovacao # só passa daqui quando o dono da conta confirma
+    steps:
+      - run: echo "Confirmado na conta do GitHub."
+
+  publicar:
+    name: Colocar no ar
+    needs: [montar, confirmar]
+    if: >-
+      !cancelled() && needs.montar.result == 'success' &&
+      (needs.confirmar.result == 'success' ||
+      (needs.confirmar.result == 'skipped' && needs.montar.outputs.aprovar == 'nao'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pagina.outputs.page_url }}
+    steps:
+      - name: Ainda é a mudança mais nova?
+        run: |
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" != "$GITHUB_SHA" ]; then
+            echo "::error title=Corrigir::Chegou uma mudança mais nova. É ela que vai ao ar."
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - id: pagina
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  vigiar:
+    name: Conferir o que está no ar
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      deployments: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: O programa é o que foi enviado?
+        run: |
+          atual=$(git ls-tree -r HEAD | LC_ALL=C grep -vP "$DADOS" | sha256sum | cut -d' ' -f1)
+          if [ "$atual" != "$PROGRAMA" ]; then
+            echo "::error::Alguém mudou o programa do site por fora."
+            exit 1
+          fi
+      - run: python3 ferramentas/no_github.py vigiar
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
