@@ -507,7 +507,7 @@ def pagina(*, site, titulo, descricao, prefixo, corpo, url="", imagem="", imagem
 
 def menu(site, prefixo):
     """As partes da página inicial, no topo e no rodapé."""
-    partes = [("campanhas", "Campanhas"), ("como-funciona", "Como funciona")]
+    partes = [("campanhas", "Campanhas")]
     if contatos(site):
         partes.append(("acompanhe", "Instagram" if perfil_instagram(site) else "Contato"))
     return "\n      ".join(f'<a href="{prefixo}index.html#{parte}">{nome}</a>' for parte, nome in partes)
@@ -632,7 +632,6 @@ def pagina_inicial(site, campanhas):
     prefixo = ""
     abertas = [c for c in campanhas if c.get("status", "aberta") == "aberta"]
     encerradas = [c for c in campanhas if c.get("status") == "encerrada"]
-    minimo = valor_minimo(site)
 
     total = sum(float(c.get("arrecadado") or 0) for c in campanhas)
     doacoes = sum(int(c.get("doacoes") or 0) for c in campanhas)
@@ -680,28 +679,6 @@ def pagina_inicial(site, campanhas):
     <div class="grade">{lista}</div>
   </section>"""
 
-    a_partir = f"a partir de {reais_curto(minimo)}"
-    passos = [
-        ("livro", "Escolha uma campanha", "Leia a história e veja quem vai receber a ajuda."),
-        por_forma(
-            FORMAS,
-            ("qr", "Gere o PIX", f"Escolha o valor, {a_partir}. O site cria o QR code e o código copia e cola na hora."),
-            ("cartao", "Escolha o valor", f"O valor é você quem escolhe, {a_partir}. A página da InfinitePay abre com ele pronto, e você paga por PIX ou cartão."),
-            ("cartao", "Escolha o valor e como pagar", f"O valor é você quem escolhe, {a_partir}. Pague por PIX, no app do seu banco, ou com cartão, na página da InfinitePay."),
-        ),
-        ("escudo", por_forma(FORMAS, "Confira o nome", "Confira a página", "Confira antes de pagar"), por_forma(
-            FORMAS,
-            "No app do banco, o recebedor tem de ser o mesmo nome mostrado na campanha.",
-            "O cartão só é pedido na página da InfinitePay, que abre pelo botão deste site.",
-            "No PIX, o recebedor tem de ser o nome mostrado na campanha. O cartão só é pedido na página da InfinitePay.",
-        )),
-        ("extrato", "Acompanhe", "O total é atualizado depois da conferência no extrato"
-                                 + (", e os comprovantes saem no Instagram." if insta else ".")),
-    ]
-    passos_html = "".join(
-        f"<li>{caixa_icone(ic)}<h3>{e(t)}</h3><p>{e(d)}</p></li>" for ic, t, d in passos
-    )
-
     garantias = [
         ("escudo", "Recebedor identificado", por_forma(
             FORMAS,
@@ -710,11 +687,10 @@ def pagina_inicial(site, campanhas):
         )),
         ("extrato", "Valores conferidos", "O total vem do extrato da conta, com a data da última conferência."),
     ]
-    depois, bloco_contato = "", ""
+    bloco_contato = ""
     if insta:
         garantias.append(("instagram", "Comprovantes no Instagram",
                           "O que foi comprado com o dinheiro é publicado no nosso perfil."))
-        depois = "<p>E depois você acompanha tudo pelo Instagram.</p>"
     garantias_html = "".join(
         f"<li>{caixa_icone(ic)}<div><strong>{e(t)}</strong><span>{e(d)}</span></div></li>" for ic, t, d in garantias
     )
@@ -731,13 +707,15 @@ def pagina_inicial(site, campanhas):
     </div>
   </section>"""
 
-    # Sem vaquinha aberta não há o que pedir: os botões de ajudar ficam de fora.
-    cta, acoes = "", '<a class="botao botao-cheio botao-grande" href="#como-funciona">Como funciona</a>'
+    # Sem vaquinha aberta não há o que pedir: os botões ficam de fora.
+    cta, acoes = "", ""
     if abertas:
         cta = (f'<a class="botao botao-cheio botao-pequeno" href="#campanhas" aria-label="Quero ajudar">{icone("coracao")}'
                '<span class="so-largo">Quero ajudar</span><span class="so-estreito">Ajudar</span></a>')
-        acoes = f"""<a class="botao botao-cheio botao-grande" href="#campanhas"><span>Ver campanhas</span>{icone('seguir')}</a>
-          <a class="botao botao-fantasma botao-grande" href="#como-funciona">Como funciona</a>"""
+        acoes = f"""
+        <div class="hero-acoes">
+          <a class="botao botao-cheio botao-grande" href="#campanhas"><span>Ver campanhas</span>{icone('seguir')}</a>
+        </div>"""
     corpo = f"""{topo(site, prefixo, cta)}
 <main id="conteudo">
   <section class="hero">
@@ -745,10 +723,7 @@ def pagina_inicial(site, campanhas):
       <div class="hero-texto">
         <p class="etiqueta">{icone('coracao')}<span>Vaquinhas solidárias</span></p>
         <h1>{com_destaque(site.get('chamada') or CHAMADA_PADRAO)}</h1>
-        <p class="hero-lead">{e(site['slogan'])}</p>
-        <div class="hero-acoes">
-          {acoes}
-        </div>
+        <p class="hero-lead">{e(site['slogan'])}</p>{acoes}
       </div>
       <ul class="garantias" aria-label="Compromissos de cada campanha">{garantias_html}</ul>
     </div>
@@ -764,15 +739,6 @@ def pagina_inicial(site, campanhas):
   </section>
 
   {bloco_encerradas}
-
-  <section class="secao" id="como-funciona" aria-labelledby="t-como">
-    <div class="secao-topo">
-      <p class="sobretitulo">Como funciona</p>
-      <h2 id="t-como">{por_forma(FORMAS, "Doar leva menos de um minuto", "Doar leva poucos minutos")}</h2>
-      {depois}
-    </div>
-    <ol class="passos">{passos_html}</ol>
-  </section>
 
   {bloco_contato}
 </main>
