@@ -1,0 +1,45 @@
+{
+ "baixado_em": "2026-12-21",
+ "arquivos": {
+  "assets/fontes/fraunces-latin-ext.woff2": {
+   "origem": "https://fonts.gstatic.com/s/fraunces/v40/6NU78FyLNQOQZAnv9bYEvDiIdE9Ea92uemAk_WBq8U_9v0c2Wa0KxCFTeO-U.woff2",
+   "bytes": 59472,
+   "sha256": "bf67426d58598c0f203f3802c21f7077d218d372fc2e0c4ffcc3b2a66b96216e"
+  },
+  "assets/fontes/fraunces-latin.woff2": {
+   "origem": "https://fonts.gstatic.com/s/fraunces/v40/6NU78FyLNQOQZAnv9bYEvDiIdE9Ea92uemAk_WBq8U_9v0c2Wa0KxC9TeA.woff2",
+   "bytes": 67380,
+   "sha256": "460720442a1e802a99354e83b86bb39c1aef13bf3ccf421affa5cfcd34a302ae"
+  },
+  "assets/fontes/OFL-fraunces.txt": {
+   "origem": "https://raw.githubusercontent.com/google/fonts/main/ofl/fraunces/OFL.txt",
+   "bytes": 4391,
+   "sha256": "bdf4c22802eaf804f998195871c6b8938aac2ac14b2d78a8bd66a6f1eced833b"
+  },
+  "assets/fontes/inter-latin-ext.woff2": {
+   "origem": "https://fonts.gstatic.com/s/inter/v21/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa25L7SUc.woff2",
+   "bytes": 85164,
+   "sha256": "8bfb02595f5ea5b0869793008207c2b3cd9f8bebb4760c53f761c23c5d80b110"
+  },
+  "assets/fontes/inter-latin.woff2": {
+   "origem": "https://fonts.gstatic.com/s/inter/v21/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa1ZL7.woff2",
+   "bytes": 48368,
+   "sha256": "7607354f1c7c3affaa83d5efbc70b35528d5f4a9d2976f5537c21a5ffc9caa90"
+  },
+  "assets/fontes/OFL-inter.txt": {
+   "origem": "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/OFL.txt",
+   "bytes": 4377,
+   "sha256": "5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57"
+  },
+  "assets/fontes/fontes.css": {
+   "origem": "gerado a partir de fonts.googleapis.com",
+   "bytes": 1732,
+   "sha256": "0a63a0172382f0ed00a253f2fcf448753e8c7bc93f38a433b81d52b9f3e57d2a"
+  },
+  "assets/qrcode.js": {
+   "origem": "https://registry.npmjs.org/qrcode-generator/-/qrcode-generator-1.4.4.tgz (package/qrcode.js, sha512-HM7yY8O2ilqhmULxGMpcHSF1EhJJ9yBj8gvDEuZ6M+KGJ0YY2hKpnXvRD+hZPLrDVck3ExIGhmPtSdcjC+guuw==)",
+   "bytes": 56694,
+   "sha256": "18ae399f81182bc9de916e9c77b195df20cc58d6f2d55a62b085a299f1bf1780"
+  }
+ }
+}
