@@ -1,0 +1,1921 @@
+/* Painel de quem cuida do site: cria, muda e publica as vaquinhas sem precisar de programador.
+
+   Não existe servidor nem cadastro. Cada mudança vira uma gravação no repositório do site no GitHub, feita com
+   uma chave que só mexe nele. A chave fica neste aparelho, embaralhada com a senha do painel, e só é aberta na
+   memória, enquanto o painel está destrancado. Quem confere e publica é o GitHub (ferramentas/no_github.py): o
+   que pode desviar dinheiro (chave PIX, conta da InfinitePay, foto, contato) só vai ao ar depois de confirmado na
+   conta do GitHub, e essa confirmação a chave guardada aqui não consegue dar.
+
+   Vale a mesma regra do site.js: nada de innerHTML. Todo elemento nasce em h(), e texto é sempre só texto. */
+(function () {
+  'use strict';
+
+  const V = window.Vaquinha;
+  const SVG = 'http://www.w3.org/2000/svg';
+  const tela = document.getElementById('conteudo');
+  const topo = document.getElementById('pn-acoes');
+  const { nome: NOME, repositorio: REPO, oficial: OFICIAL, perfilExemplo: PERFIL_DE_EXEMPLO } = tela.dataset;
+  const [CONTA, NOME_DO_REPO = ''] = REPO.split('/');
+  // A demonstração neste computador (ferramentas/painel_local.py) troca estes dois endereços.
+  const API = tela.dataset.api || 'https://api.github.com';
+  const GITHUB = tela.dataset.github || 'https://github.com';
+  const VERSAO_DA_API = '2026-03-10';
+  const RAMO = 'main';
+  const DADOS = 'dados/campanhas.json';
+  const FLUXO = '.github/workflows/publicar.yml';
+  const AMBIENTE = 'aprovacao';
+  // Fotos das vaquinhas. O resto de img/ faz parte do programa: mexer nele trava a publicação.
+  // A mesma regra está em ferramentas/no_github.py e no publicar.yml.
+  const FOTO_DE_VAQUINHA = /^img\/[A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+\.([Jj][Pp][Ee]?[Gg]|[Pp][Nn][Gg]|[Ww][Ee][Bb][Pp])$/;
+  const DIAS_DA_CHAVE = 366;
+  const MINUTOS_ABERTO = 15;
+  const CATEGORIAS = ['Saúde', 'Moradia', 'Alimentação', 'Educação', 'Animais', 'Emergência', 'Família'];
+  const NOVA = '(nova)';
+
+  const estado = { chave: '', login: '', autor: null, criada: '', base: null, anterior: '', enviadoEm: 0, ultima: null, toque: 0 };
+  const fotosDaqui = new Map();      // caminho -> endereço de uma foto mandada agora, que o site ainda não tem
+  let paraLigar = [], limpezas = []; // o que começa quando a tela aparece e o que para quando ela sai
+  let vezDaTela = 0;
+
+
+  // ================================================================ ajudantes
+
+  function h(nome, props, ...filhos) {
+    const [tag, ...classes] = nome.split('.');
+    const el = document.createElement(tag);
+    if (classes.length) el.className = classes.join(' ');
+    for (const [p, v] of Object.entries(props || {})) {
+      if (v === null || v === undefined || v === false) continue;
+      if (p.startsWith('on')) el.addEventListener(p.slice(2), v);
+      else if (p === 'value' || p === 'checked' || p === 'disabled') el[p] = v;
+      else if (p === 'class') el.className += ' ' + v;
+      else el.setAttribute(p, v === true ? '' : String(v));
+    }
+    return por(el, filhos);
+  }
+
+  function por(el, filhos) {
+    for (const f of [filhos].flat(Infinity)) if (f || f === 0) el.append(f);
+    return el;
+  }
+
+  function trocar(el, ...filhos) { el.replaceChildren(); return por(el, filhos); }
+
+  function icone(nome, classe) {
+    const svg = document.createElementNS(SVG, 'svg');
+    const props = { class: 'icone' + (classe ? ' ' + classe : ''), viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+      'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', focusable: 'false' };
+    for (const p in props) svg.setAttribute(p, props[p]);
+    const uso = document.createElementNS(SVG, 'use');
+    uso.setAttribute('href', '#i-' + nome);
+    svg.append(uso);
+    return svg;
+  }
+
+  // Textos do próprio painel: o que está entre ** vira negrito. Nunca usar com texto digitado.
+  const frase = (texto) => texto.split('**').map((parte, i) => (i % 2 ? h('strong', null, parte) : parte));
+
+  const dormir = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  const reais = V.reais;
+  const numero = (v, casas = 2) => v.toLocaleString('pt-BR', { minimumFractionDigits: casas, maximumFractionDigits: casas });
+  const centavos = (v) => Math.round(v * 100) / 100;
+  const plural = (n, um, muitos) => `${n.toLocaleString('pt-BR')} ${n === 1 ? um : muitos}`;
+  const dois = (n) => String(n).padStart(2, '0');
+  const diaIso = (d) => `${d.getFullYear()}-${dois(d.getMonth() + 1)}-${dois(d.getDate())}`;
+  const dataBr = (iso) => (/^\d{4}-\d\d-\d\d$/.test(iso || '') ? iso.split('-').reverse().join('/') : iso || '');
+  const semAcento = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const limpo = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+  const pausado = (ms, fazer) => { let r; return (...a) => { clearTimeout(r); r = setTimeout(() => fazer(...a), ms); }; };
+
+  function dataHora(momento) {
+    const d = new Date(momento);
+    return `${dataBr(diaIso(d))} às ${dois(d.getHours())}:${dois(d.getMinutes())}`;
+  }
+  function quandoFoi(momento) {
+    const dias = Math.round((new Date(diaIso(new Date())) - new Date(diaIso(new Date(momento)))) / 864e5);
+    return dias === 0 || dias === 1 ? dataHora(momento).replace(/^\S+/, dias ? 'ontem' : 'hoje') : dataHora(momento);
+  }
+
+  const emBytes = (texto) => new TextEncoder().encode(texto);
+  function paraB64(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  function deB64(b64) { return Uint8Array.from(atob(b64.replace(/\s/g, '')), (c) => c.charCodeAt(0)); }
+
+  function guardado(chave) {
+    try { return JSON.parse(localStorage.getItem(chave)); } catch { return null; }
+  }
+  function guardar(chave, valor) {
+    try {
+      if (valor === null) localStorage.removeItem(chave); else localStorage.setItem(chave, JSON.stringify(valor));
+      return true;
+    } catch { return false; }
+  }
+
+
+  // ================================================================ regras (as mesmas do gerador)
+
+  const EMAIL_PIX = /^[a-z0-9.!#$&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+  function cpfValido(cpf) {
+    if (!/^\d{11}$/.test(cpf) || cpf === cpf[0].repeat(11)) return false;
+    return [9, 10].every((n) => {
+      let soma = 0;
+      for (let i = 0; i < n; i++) soma += Number(cpf[i]) * (n + 1 - i);
+      return ((soma * 10) % 11) % 10 === Number(cpf[n]);
+    });
+  }
+
+  // Só de números ou com letras (a partir de julho de 2026): cada caractere vale o código dele menos 48.
+  function cnpjValido(cnpj) {
+    if (!/^[0-9A-Z]{12}\d{2}$/.test(cnpj) || cnpj === cnpj[0].repeat(14)) return false;
+    return [12, 13].every((n) => {
+      let soma = 0;
+      for (let i = 0; i < n; i++) soma += (cnpj.charCodeAt(i) - 48) * (((n - 1 - i) % 8) + 2);
+      const resto = soma % 11;
+      return (resto < 2 ? 0 : 11 - resto) === Number(cnpj[n]);
+    });
+  }
+
+  function telefoneDoBrasil(digitos) {
+    const m = /^55([1-9][1-9])(\d+)$/.exec(digitos);
+    if (!m) return '';
+    return /^9\d{8}$/.test(m[2]) || /^[2-5]\d{7}$/.test(m[2]) ? '+' + digitos : '';
+  }
+
+  // Igual a ferramentas/chaves_pix.py. Devolve { tipo, chave, avisos } ou { erro }.
+  function conferirChave(bruta) {
+    const chave = String(bruta || '').trim();
+    const avisos = [];
+    if (!chave) return { erro: 'Digite a chave PIX.' };
+    if (chave.includes('@')) {
+      if (/\s/.test(chave)) return { erro: 'A chave de e-mail tem espaço no meio.' };
+      const email = chave.toLowerCase();
+      if (email.length > 77) return { erro: 'Chave de e-mail com mais de 77 letras não existe no PIX.' };
+      if (!EMAIL_PIX.test(email)) return { erro: 'Isto não parece um e-mail válido.' };
+      return { tipo: 'e-mail', chave: email, avisos };
+    }
+    if (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(chave)) return { tipo: 'chave aleatória', chave: chave.toLowerCase(), avisos };
+    if (chave.startsWith('+')) {
+      const digitos = chave.slice(1).replace(/[\s().-]/g, '');
+      const tel = telefoneDoBrasil(digitos);
+      if (!tel) return { erro: 'Este telefone não é válido. Use +55, o DDD e o número (ex.: +5511912345678).' };
+      avisos.push('É um telefone, e ele vai aparecer para todo mundo no site. Para mais privacidade, prefira uma chave aleatória.');
+      return { tipo: 'telefone', chave: tel, avisos };
+    }
+    const semPontos = chave.replace(/[\s./()-]/g, '').toUpperCase();
+    const pareceCelular = /^[1-9][1-9]9\d{8}$/.test(semPontos);
+    if (/^\d{11}$/.test(semPontos)) {
+      if (cpfValido(semPontos)) {
+        if (pareceCelular) avisos.push(`Foi lida como CPF, mas também parece um celular. Se for celular, escreva +55${semPontos}.`);
+        avisos.push('É um CPF, e ele vai aparecer para todo mundo no site. Para mais privacidade, prefira uma chave aleatória ou de e-mail.');
+        return { tipo: 'CPF', chave: semPontos, avisos };
+      }
+      if (pareceCelular) return { erro: `Isto parece um celular. Chave de telefone começa com +55: escreva +55${semPontos}.` };
+      return { erro: 'Este CPF não existe: algum número foi digitado errado.' };
+    }
+    if (/^[0-9A-Z]{12}\d{2}$/.test(semPontos)) {
+      if (cnpjValido(semPontos)) return { tipo: 'CNPJ', chave: semPontos, avisos };
+      return { erro: 'Este CNPJ não existe: algum número foi digitado errado.' };
+    }
+    const digitos = chave.replace(/\D/g, '');
+    if (digitos === semPontos && (digitos.length === 12 || digitos.length === 13) && telefoneDoBrasil(digitos)) {
+      return { erro: `Isto parece um telefone. Escreva com o + na frente: ${telefoneDoBrasil(digitos)}.` };
+    }
+    if (digitos === semPontos && digitos.length === 10) return { erro: 'Isto parece um telefone. Chave de telefone começa com +55 e o DDD.' };
+    return { erro: 'Isto não é CPF, CNPJ, telefone (+55…), e-mail nem chave aleatória.' };
+  }
+
+  // Igual a ferramentas/infinitepay.py. Devolve { tag }, sem o $ da frente, ou { erro }.
+  function conferirTag(bruta) {
+    const texto = String(bruta || '').trim();
+    const achada = /^\$?([a-z0-9_][a-z0-9._-]{1,59})$/i.exec(texto);
+    if (achada) return { tag: achada[1] };
+    return { erro: texto ? 'Isto não é uma InfiniteTag. Ela começa com $ e não tem espaço nem acento.' : 'Digite a InfiniteTag da conta.' };
+  }
+
+  function idDoTitulo(titulo, usados) {
+    let base = semAcento(titulo).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    if (base.length > 48) base = base.slice(0, 48).replace(/-[^-]*$/, '');
+    // O Windows não deixa criar pastas com estes nomes, e o gerador também roda nele.
+    if (!base || /^(con|prn|aux|nul|com\d|lpt\d)$/.test(base)) base = base ? `vaquinha-${base}` : 'vaquinha';
+    let id = base;
+    for (let n = 2; usados.has(id); n++) id = `${base}-${n}`;
+    return id;
+  }
+
+  // Aceita "@perfil", "perfil" ou o link do perfil. Devolve null se não der para entender.
+  function lerInstagram(texto) {
+    const t = limpo(texto).replace(/^(https?:\/\/)?(www\.)?instagram\.com\//i, '').replace(/^@/, '').replace(/[/?].*$/, '');
+    return !t || /^[A-Za-z0-9._]{1,30}$/.test(t) ? t : null;
+  }
+  function lerWhatsapp(texto) {
+    const n = String(texto || '').replace(/\D/g, '').replace(/^0+/, '');
+    if (!n) return '';
+    const com55 = n.length === 10 || n.length === 11 ? '55' + n : n;
+    return telefoneDoBrasil(com55) ? com55 : null;
+  }
+  function lerFacebook(texto) {
+    const t = limpo(texto);
+    if (!t) return '';
+    try {
+      const u = new URL(/^https?:\/\//i.test(t) ? t.replace(/^http:/i, 'https:') : 'https://' + t);
+      const serve = /^((www|m|web)\.)?facebook\.com$|^(www\.)?fb\.com$|^fb\.me$/.test(u.hostname);
+      return serve && u.pathname.length > 1 ? u.href : null;
+    } catch { return null; }
+  }
+  function lerEmail(texto) {
+    const t = limpo(texto);
+    return !t || /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(t) ? t : null;
+  }
+
+  const ehExemplo = (c) => c.exemplo === true;
+  const aberta = (c) => (c.status || 'aberta') === 'aberta';
+  const semBarra = (caminho) => String(caminho || '').replace(/^\/+/, '');
+  // Para onde vai o dinheiro de uma vaquinha: [conta, de quem é]. Só o que está preenchido certo.
+  const destinos = (c) => [
+    c.pix && !conferirChave(c.pix.chave).erro && [c.pix.chave, c.pix.titular],
+    c.infinitepay && !conferirTag(c.infinitepay.tag).erro && [`InfinitePay $${c.infinitepay.tag}`, c.infinitepay.titular],
+  ].filter(Boolean);
+  function fotosUsadas(dados) {
+    const usadas = [dados.site.imagem_compartilhar];
+    for (const c of dados.campanhas) usadas.push(c.capa, c.anuncio && c.anuncio.foto);
+    return new Set(usadas.filter(Boolean).map(semBarra));
+  }
+
+  // Daqui até vaiPedirConfirmacao, a mesma conta de ferramentas/no_github.py. É só para avisar antes: quem decide o que
+  // precisa de confirmação é o GitHub.
+  const SENSIVEL = new RegExp('(?![a-z0-9])[\\p{L}\\p{N}]|https?:|www\\.|@|\\barroba\\b|\\bponto com\\b|[a-z0-9]_[a-z0-9]'
+    + '|[a-z0-9-]+\\.(com|net|org|br|me|ly|la|li|link|site|online|app|shop|store|xyz|info|top|io|co|bio|page|dev)\\b'
+    + '|\\d(?:[^a-z0-9]{0,3}\\d){8}|(?:\\b(?:zero|uma?|dois|duas|tres|quatro|cinco|seis|meia|sete|oito|nove)\\b\\W{0,3}){5}'
+    + '|\\bconta\\b\\D{0,15}\\d{3}|[0-9a-f]{8}-[0-9a-f]{4}-'
+    + '|\\$[a-z]|\\b(infinite\\W{0,3}(?:pay|tag)|mercado\\W{0,3}pago|pag\\W{0,3}(?:seguro|bank)|pic\\W{0,3}pay|mpago)\\b'
+    + '|\\b(pix|chave|whats\\w*|wpp|zap\\w*|telegram|insta|instagram|facebook|direct|agencia)\\b', 'u');
+  const semDisfarce = (t) => t.normalize('NFKD').replace(/[\p{Mn}\p{Cf}]/gu, '').toLowerCase();
+
+  // As frases da vaquinha que falam de contato, link ou pagamento.
+  function trechosSensiveis(c) {
+    const textos = [c.titulo, c.resumo, c.beneficiario, c.categoria, c.capa_descricao, ...(c.historia || []), ...(c.uso_do_dinheiro || []).map((i) => i.item),
+      c.pix && c.pix.relacao, c.anuncio && c.anuncio.frase];
+    const juntos = textos.filter(Boolean).join('\n').replace(/\n+(?=[^\p{L}\n]{0,3}\d)/gu, ' ');
+    return juntos.replace(/([.!?…;])\s+(?!\d)/g, '$1\n').split('\n').map(limpo).filter((f) => SENSIVEL.test(semDisfarce(f)));
+  }
+
+  function vaiPedirConfirmacao(antes, depois) {
+    const motivos = new Set();
+    const velhas = new Map(antes.campanhas.map((c) => [c.id, c]));
+    const pix = (c) => JSON.stringify(['chave', 'titular', 'cidade'].map((k) => limpo(c.pix && c.pix[k])));
+    const conta = (c) => JSON.stringify(['tag', 'titular'].map((k) => limpo(c.infinitepay && c.infinitepay[k])));
+    for (const c of depois.campanhas) {
+      const velha = velhas.get(c.id);
+      if (!velha || ehExemplo(velha) !== ehExemplo(c)) { motivos.add('é uma vaquinha nova'); continue; }
+      if (pix(velha) !== pix(c)) motivos.add('muda a chave PIX');
+      if (conta(velha) !== conta(c)) motivos.add('muda a conta da InfinitePay');
+      if (semBarra(velha.capa) !== semBarra(c.capa)) motivos.add('muda a foto');
+      const conhecidos = new Set(trechosSensiveis(velha).map((f) => f.toLowerCase()));
+      if (trechosSensiveis(c).some((f) => !conhecidos.has(f.toLowerCase()))) motivos.add('tem contato ou pagamento no texto');
+    }
+    const campos = Object.keys({ ...antes.site, ...depois.site });
+    if (campos.some((k) => JSON.stringify(antes.site[k] || '') !== JSON.stringify(depois.site[k] || ''))) motivos.add('muda os dados do site');
+    return [...motivos];
+  }
+
+
+  // ================================================================ cofre: a chave guardada neste aparelho
+
+  const COFRE = 'painel-cofre';
+  const ERROS_DE_SENHA = 'painel-erros';
+  const RASCUNHOS = 'painel-rascunhos';
+  const VOLTAS = 600000;
+
+  async function chaveDaSenha(senha, sal, voltas) {
+    const bruta = await crypto.subtle.importKey('raw', emBytes(senha.normalize('NFC')), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: sal, iterations: voltas }, bruta,
+      { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+
+  async function fecharCofre(senha, segredo) {
+    const sal = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const chave = await chaveDaSenha(senha, sal, VOLTAS);
+    const dados = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: emBytes(REPO) }, chave, emBytes(JSON.stringify(segredo)));
+    guardar(ERROS_DE_SENHA, null);
+    return guardar(COFRE, { v: 1, voltas: VOLTAS, sal: paraB64(sal), iv: paraB64(iv), dados: paraB64(new Uint8Array(dados)) });
+  }
+
+  // Devolve o segredo, ou null se a senha estiver errada.
+  async function abrirCofre(senha) {
+    const c = guardado(COFRE);
+    const chave = await chaveDaSenha(senha, deB64(c.sal), c.voltas);
+    try {
+      const aberto = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: deB64(c.iv), additionalData: emBytes(REPO) }, chave, deB64(c.dados));
+      return JSON.parse(new TextDecoder().decode(aberto));
+    } catch { return null; }
+  }
+
+  function esquecerAparelho() {
+    for (const chave of [COFRE, ERROS_DE_SENHA]) guardar(chave, null);
+    Object.assign(estado, { chave: '', login: '', autor: null, base: null, ultima: null });
+  }
+
+  function recomecar() { esquecerAparelho(); mostrar(verPrimeiroAcesso()); }
+
+  function trancar(motivo) {
+    if (!estado.chave) return;
+    Object.assign(estado, { chave: '', autor: null, base: null });
+    rotear();
+    if (motivo) V.avisar(motivo);
+  }
+
+  function senhaFraca(senha) {
+    const s = semAcento(senha).toLowerCase();
+    if (senha.length < 8) return 'Use pelo menos 8 letras ou números.';
+    if (/^\d+$/.test(s) && s.length < 12) return 'Só com números é fácil de adivinhar. Misture letras.';
+    if (new Set(s).size < 4 || '01234567890123456789'.includes(s) || /^(senha|password|qwerty|abcdefgh)/.test(s)) return 'Esta senha é fácil de adivinhar. Escolha outra.';
+    const letras = (t) => semAcento(t).toLowerCase().replace(/[^a-z]/g, '');
+    const nomes = [CONTA, (document.querySelector('.marca') || {}).textContent].map(letras).filter((n) => n.length > 3);
+    if (nomes.includes(letras(senha))) return 'Não use o nome do site como senha.';
+    return '';
+  }
+
+  const diasDaChave = () => (estado.criada ? DIAS_DA_CHAVE - Math.floor((Date.now() - new Date(estado.criada)) / 864e5) : 999);
+
+
+  // ================================================================ GitHub
+
+  class Falha extends Error {
+    constructor(tipo, mensagem, codigo = 0) { super(mensagem); this.tipo = tipo; this.codigo = codigo; }
+  }
+
+  async function pedirUmaVez(metodo, caminho, corpo, { cru = false, chave = estado.chave } = {}) {
+    const cabecalhos = { Accept: cru ? 'application/vnd.github.raw+json' : 'application/vnd.github+json', 'X-GitHub-Api-Version': VERSAO_DA_API };
+    if (chave) cabecalhos.Authorization = 'Bearer ' + chave;
+    if (corpo) cabecalhos['Content-Type'] = 'application/json';
+    const parar = new AbortController();
+    const relogio = setTimeout(() => parar.abort(), 60000);
+    let r, dados;
+    try {
+      r = await fetch(API + caminho, { method: metodo, headers: cabecalhos, body: corpo ? JSON.stringify(corpo) : undefined,
+        cache: 'no-store', credentials: 'omit', signal: parar.signal });
+      if (cru && r.ok) return await r.blob();
+      const texto = await r.text();
+      try { dados = texto ? JSON.parse(texto) : null; } catch { dados = null; }
+    } catch {
+      throw new Falha('rede', 'Não consegui falar com o GitHub. Veja se a internet está funcionando e tente de novo.');
+    } finally {
+      clearTimeout(relogio);
+    }
+    if (r.ok) return dados;
+    const detalhe = (dados && dados.message) || '';
+    if (r.status === 401) throw new Falha('chave', 'A chave do GitHub guardada aqui não vale mais.', 401);
+    if (r.status === 429 || (r.status === 403 && (r.headers.get('x-ratelimit-remaining') === '0' || /rate limit/i.test(detalhe)))) {
+      throw new Falha('limite', 'O GitHub pediu para esperar um pouco. Tente de novo daqui a alguns minutos.', r.status);
+    }
+    if (r.status === 410) throw new Falha('velho', 'O painel ficou antigo para o GitHub. Peça para quem fez o site atualizar o painel.', 410);
+    if (r.status >= 500) throw new Falha('github', 'O GitHub está com problema agora. Tente de novo daqui a pouco.', r.status);
+    throw new Falha('pedido', `O GitHub não aceitou o pedido (${r.status}${detalhe ? ': ' + detalhe : ''}).`, r.status);
+  }
+
+  async function pedir(metodo, caminho, corpo, opcoes) {
+    try {
+      return await pedirUmaVez(metodo, caminho, corpo, opcoes);
+    } catch (erro) {
+      // Só leitura pode ser repetida sem risco de gravar duas vezes.
+      if (metodo !== 'GET' || (erro.tipo !== 'rede' && erro.tipo !== 'github')) throw erro;
+      await dormir(1200);
+      return pedirUmaVez(metodo, caminho, corpo, opcoes);
+    }
+  }
+
+  const noRepo = (resto) => `/repos/${REPO}${resto}`;
+
+  async function lerVersao(sha) {
+    const commit = await pedir('GET', noRepo(`/git/commits/${sha}`));
+    const arvore = await pedir('GET', noRepo(`/git/trees/${commit.tree.sha}?recursive=1`));
+    const arquivos = new Map(arvore.tree.filter((i) => i.type === 'blob').map((i) => [i.path, i.sha]));
+    if (!arquivos.has(DADOS)) throw new Falha('dados', 'Esta versão não tem os dados do site.');
+    const blob = await pedir('GET', noRepo(`/git/blobs/${arquivos.get(DADOS)}`));
+    const texto = new TextDecoder().decode(deB64(blob.content));
+    let dados;
+    try { dados = JSON.parse(texto); } catch { dados = null; }
+    if (!dados || !dados.site || !Array.isArray(dados.campanhas)) throw new Falha('dados', 'Os dados do site estão com defeito. Fale com quem fez o site.');
+    return { sha, arvore: commit.tree.sha, arquivos, texto, dados, quando: commit.committer.date, mensagem: commit.message };
+  }
+
+  async function carregar() {
+    const ref = await pedir('GET', noRepo(`/git/ref/heads/${RAMO}`));
+    const sha = ref.object.sha;
+    // Logo depois de gravar, o GitHub às vezes ainda responde com a versão de antes.
+    const atrasado = estado.base && sha === estado.anterior && Date.now() - estado.enviadoEm < 60000;
+    if (!estado.base || (estado.base.sha !== sha && !atrasado)) estado.base = await lerVersao(sha);
+    return estado.base;
+  }
+
+  // Grava uma versão nova. aplicar(dados) muda os dados; fotos = [{ caminho, b64 } ou { caminho, sha }].
+  async function enviar({ mensagem, aplicar, fotos = [], igual = false, andamento = () => {} }) {
+    for (let vez = 1; ; vez++) {
+      andamento('Conferindo…');
+      const base = await carregar();
+      const dados = JSON.parse(base.texto);
+      if (aplicar) aplicar(dados);
+      const texto = aplicar ? JSON.stringify(dados, null, 2) + '\n' : base.texto;
+      const itens = [];
+      const arquivos = new Map(base.arquivos);
+      for (const foto of fotos) {
+        if (arquivos.get(foto.caminho) === (foto.sha || '-')) continue;
+        if (!foto.sha) {
+          andamento('Mandando a foto…');
+          foto.sha = (await pedir('POST', noRepo('/git/blobs'), { content: foto.b64, encoding: 'base64' })).sha;
+        }
+        arquivos.set(foto.caminho, foto.sha);
+        itens.push({ path: foto.caminho, mode: '100644', type: 'blob', sha: foto.sha });
+      }
+      const usadas = fotosUsadas(dados);
+      for (const caminho of base.arquivos.keys()) {
+        if (!FOTO_DE_VAQUINHA.test(caminho) || usadas.has(caminho)) continue;
+        arquivos.delete(caminho);
+        itens.push({ path: caminho, mode: '100644', type: 'blob', sha: null });
+      }
+      if (texto !== base.texto) {
+        const blob = await pedir('POST', noRepo('/git/blobs'), { content: texto, encoding: 'utf-8' });
+        arquivos.set(DADOS, blob.sha);
+        itens.push({ path: DADOS, mode: '100644', type: 'blob', sha: blob.sha });
+      }
+      if (!itens.length && !igual) return null;
+      andamento('Gravando…');
+      const arvore = itens.length ? (await pedir('POST', noRepo('/git/trees'), { base_tree: base.arvore, tree: itens })).sha : base.arvore;
+      const autor = { ...estado.autor, date: new Date().toISOString().replace(/\.\d+Z$/, 'Z') };
+      const commit = await pedir('POST', noRepo('/git/commits'), { message: mensagem, tree: arvore, parents: [base.sha], author: autor, committer: autor });
+      try {
+        await pedir('PATCH', noRepo(`/git/refs/heads/${RAMO}`), { sha: commit.sha, force: false });
+      } catch (erro) {
+        // Alguém gravou no meio do caminho: lê de novo e junta as duas mudanças.
+        if ((erro.codigo === 422 || erro.codigo === 409) && vez < 4) { await dormir(700 * vez); continue; }
+        throw erro;
+      }
+      Object.assign(estado, { anterior: base.sha, enviadoEm: Date.now(),
+        base: { sha: commit.sha, arvore, arquivos, texto, dados, quando: autor.date, mensagem } });
+      return commit.sha;
+    }
+  }
+
+  // As publicações do site que o GitHub conhece, da mais nova para a mais antiga.
+  async function rodadas(filtro) {
+    const lista = (await pedir('GET', noRepo(`/actions/runs?${filtro}&per_page=30`))).workflow_runs || [];
+    return lista.filter((r) => r.event !== 'schedule' && String(r.path || '').split('@')[0] === FLUXO).sort((a, b) => b.id - a.id);
+  }
+  const paginaDaRodada = (r) => `${GITHUB}/${REPO}/actions/runs/${r.id}`;
+
+  // Em que pé está a publicação de uma versão.
+  async function situacao(sha) {
+    const [rodada] = await rodadas(`head_sha=${sha}`);
+    if (!rodada) return { fase: 'fila', link: `${GITHUB}/${REPO}/actions` };
+    const s = { fase: 'montando', link: paginaDaRodada(rodada), itens: [], erros: [] };
+    if (['pending', 'queued', 'requested'].includes(rodada.status)) {
+      // Uma publicação anterior, parada à espera de confirmação, pode segurar a fila.
+      const outra = (await rodadas('status=waiting')).find((r) => r.id < rodada.id);
+      return outra ? { ...s, fase: 'presa', link: paginaDaRodada(outra) } : { ...s, fase: 'fila' };
+    }
+    if (rodada.status === 'completed' && rodada.conclusion === 'success') return { ...s, fase: 'no-ar' };
+    if (rodada.status === 'completed' && rodada.conclusion === 'cancelled') return { ...s, fase: 'interrompida' };
+    const { jobs = [] } = await pedir('GET', noRepo(`/actions/runs/${rodada.id}/jobs?per_page=30`));
+    const tarefa = (nome) => jobs.find((j) => j.name === nome) || {};
+    const montar = tarefa('Conferir e montar'), confirmar = tarefa('Confirmar'), colocar = tarefa('Colocar no ar');
+    if (rodada.status === 'waiting' || confirmar.status === 'waiting') s.fase = 'espera';
+    else if (rodada.status === 'completed') s.fase = confirmar.conclusion === 'failure' ? 'recusada' : 'erro';
+    else if (colocar.status === 'in_progress') s.fase = 'publicando';
+    if ((s.fase === 'espera' || s.fase === 'erro') && montar.id) {
+      const caminho = noRepo(`/check-runs/${montar.id}/annotations?per_page=50`);
+      let notas = [];
+      try { notas = await pedir('GET', caminho); } catch {
+        try { notas = await pedir('GET', caminho, null, { chave: '' }); } catch { /* fica só o link */ }
+      }
+      const linhas = (titulo) => notas.filter((n) => n.title === titulo).flatMap((n) => String(n.message).split('\n')).map(limpo).filter(Boolean);
+      s.itens = linhas('Confirmar');
+      s.erros = linhas('Corrigir');
+    }
+    return s;
+  }
+
+  async function versaoNoAr() {
+    const lista = await pedir('GET', noRepo('/deployments?environment=github-pages&per_page=10'));
+    for (const d of lista) {
+      const passos = await pedir('GET', noRepo(`/deployments/${d.id}/statuses?per_page=1`));
+      if (passos[0] && passos[0].state === 'success') return d.sha;
+    }
+    return '';
+  }
+
+
+  // ================================================================ peças da tela
+
+  function botao(rotulo, { icone: figura, depois, classe = 'botao-fantasma', ...props } = {}) {
+    return h('button.botao', { type: 'button', class: classe, ...props }, figura && icone(figura), h('span', null, rotulo), depois && icone(depois));
+  }
+  function linkFora(rotulo, href, { icone: figura = 'abrir', classe = 'botao-fantasma', ...props } = {}) {
+    return h('a.botao', { class: classe, href, target: '_blank', rel: 'noopener', ...props }, h('span', null, rotulo), icone(figura));
+  }
+  const caixaIcone = (nome, classe) => h('span.icone-caixa', { class: classe }, icone(nome));
+  const girando = () => h('span.pn-gira', { 'aria-hidden': 'true' });
+  const titulo = (texto) => h('h1', { tabindex: '-1' }, texto);
+
+  function mostrar(...conteudo) {
+    limpezas.forEach((f) => f());
+    limpezas = [];
+    trocar(tela, conteudo);
+    paraLigar.splice(0).forEach((f) => f());
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    const alvo = tela.querySelector('[autofocus]') || tela.querySelector('h1');
+    if (alvo) alvo.focus({ preventScroll: true });
+    trocar(topo, estado.chave && h('button.botao-mini', { type: 'button', onclick: () => trancar('Painel trancado.') }, icone('cadeado'), h('span', null, 'Sair')));
+  }
+
+  const carregando = (texto = 'Carregando…') => h('p.pn-carregando', { role: 'status' }, girando(), h('span', null, texto));
+
+  function voltarPara(rota, rotulo = 'Voltar') {
+    return h('a.voltar', { href: '#' + rota }, icone('voltar'), h('span', null, rotulo));
+  }
+
+  // Janela por cima da tela. montar(fechar) devolve o conteúdo; a promessa devolve o que foi passado a fechar().
+  function janela(nome, montar, { classe } = {}) {
+    return new Promise((responder) => {
+      const fechar = (valor) => { responder(valor); if (d.open) d.close(); };
+      const caixa = h('div.dialogo-caixa');
+      const d = h('dialog.dialogo', { class: classe, 'aria-labelledby': 'pn-nome-da-janela' }, caixa);
+      por(caixa, [h('div.dialogo-alca', { 'aria-hidden': 'true' }),
+        h('header.dialogo-topo', null, h('h2.pn-janela-nome', { id: 'pn-nome-da-janela', tabindex: '-1' }, nome),
+          h('button.fechar', { type: 'button', 'aria-label': 'Fechar', onclick: () => fechar() }, icone('fechar'))),
+        montar(fechar, d)]);
+      d.addEventListener('close', () => {
+        responder(undefined);
+        d.remove();
+        if (!document.querySelector('dialog[open]')) document.documentElement.classList.remove('travado');
+      });
+      let fora = false;
+      d.addEventListener('pointerdown', (ev) => { fora = ev.target === d; });
+      d.addEventListener('click', (ev) => { if (ev.target === d && fora) fechar(); });
+      document.body.append(d);
+      document.documentElement.classList.add('travado');
+      d.showModal();
+      (d.querySelector('[autofocus]') || d.querySelector('h2')).focus({ preventScroll: true });
+    });
+  }
+
+  function perguntar(nome, texto, { sim, nao = 'Voltar', perigo = false }) {
+    return janela(nome, (fechar) => [
+      [].concat(texto).map((t) => h('p', null, typeof t === 'string' ? frase(t) : t)),
+      h('div.pn-botoes', null, botao(sim, { classe: perigo ? 'pn-perigo' : 'botao-cheio', onclick: () => fechar(true) }),
+        botao(nao, { onclick: () => fechar(false) }))]);
+  }
+
+  function mostrarFalha(erro) {
+    if (erro.tipo === 'chave') { mostrar(verChaveVencida()); return; }
+    if (!erro.tipo) console.error(erro);
+    const texto = erro.tipo ? erro.message : `O painel encontrou um problema: ${erro.message}`;
+    janela('Não deu certo', (fechar) => [h('p', null, texto),
+      h('p.dica', null, 'Nada se perdeu: o que você digitou no formulário fica guardado neste aparelho.'),
+      h('div.pn-botoes', null, botao('Entendi', { classe: 'botao-cheio', onclick: () => fechar() }))]);
+  }
+
+  // Roda uma tarefa com o botão ocupado, sem deixar tocar duas vezes.
+  async function comBotao(b, tarefa) {
+    if (b.disabled) return undefined;
+    const rotulo = b.querySelector('span');
+    const antes = rotulo.textContent;
+    const roda = girando();
+    b.disabled = true;
+    b.setAttribute('aria-busy', 'true');
+    b.prepend(roda);
+    try {
+      return await tarefa((texto) => { rotulo.textContent = texto; });
+    } catch (erro) {
+      mostrarFalha(erro);
+      return undefined;
+    } finally {
+      roda.remove();
+      b.disabled = false;
+      b.removeAttribute('aria-busy');
+      rotulo.textContent = antes;
+    }
+  }
+
+  let conta = 0;
+  // Um campo do formulário: rótulo, entrada, dica e erro sempre no mesmo lugar.
+  function campo(rotulo, { dica, valor = '', linhas, paragrafos, opcoes, dinheiro, max, opcional, ...props } = {}) {
+    const id = `pn-c${++conta}`;
+    let entrada;
+    if (opcoes) entrada = h('select.pn-entrada', { id, ...props }, opcoes.map((o) => h('option', { value: o }, o || 'Escolha')));
+    else if (linhas) entrada = h('textarea.pn-entrada', { id, rows: linhas, maxlength: max, ...props });
+    else entrada = h('input.pn-entrada', { id, type: 'text', maxlength: max, autocomplete: 'off', inputmode: dinheiro && 'decimal', ...props });
+    entrada.value = valor;
+    const nota = h('p.dica', { id: id + '-d', hidden: !dica }, dica);
+    const erro = h('p.dica.erro', { id: id + '-e', hidden: true, role: 'alert' });
+    const contador = max > 20 ? h('span.pn-contador', { 'aria-hidden': 'true' }) : null;
+    entrada.setAttribute('aria-describedby', `${id}-d ${id}-e`);
+    const crescer = () => { if (linhas > 1) { entrada.style.height = 'auto'; entrada.style.height = `${entrada.scrollHeight + 4}px`; } };
+    const contar = () => { if (contador) contador.textContent = entrada.value.length > max * 0.7 ? `${entrada.value.length}/${max}` : ''; };
+    const c = {
+      entrada,
+      el: h('div.pn-campo', null,
+        h('label.pn-rotulo', { for: id }, h('span', null, rotulo), opcional && h('small', null, 'opcional'), contador),
+        dinheiro ? h('div.input-dinheiro', null, h('span', { 'aria-hidden': 'true' }, 'R$'), entrada) : entrada, nota, erro),
+      get valor() { return paragrafos ? entrada.value.replace(/\r/g, '').trim() : limpo(entrada.value); },
+      set valor(v) { entrada.value = v; crescer(); contar(); },
+      get numero() { return V.lerValor(entrada.value); },
+      errar(texto) {
+        erro.hidden = !texto;
+        erro.textContent = texto || '';
+        nota.hidden = !!texto || !nota.textContent;
+        if (texto) entrada.setAttribute('aria-invalid', 'true'); else entrada.removeAttribute('aria-invalid');
+        return !texto;
+      },
+      dizer(texto) { nota.textContent = texto || ''; nota.hidden = !texto; },
+      ajustar: () => { crescer(); contar(); },
+    };
+    entrada.addEventListener('input', () => { c.errar(''); crescer(); contar(); });
+    if (dinheiro) {
+      entrada.classList.remove('pn-entrada');
+      entrada.addEventListener('blur', () => { if (limpo(entrada.value)) entrada.value = numero(c.numero); });
+    }
+    requestAnimationFrame(c.ajustar);
+    return c;
+  }
+
+  function levarAoErro(campos) {
+    const ruim = campos.find((c) => c);
+    if (!ruim) return;
+    const alvo = ruim.entrada || ruim;
+    alvo.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    alvo.focus({ preventScroll: true });
+  }
+
+  const porcento = (c) => (c.meta > 0 ? Math.max(0, (Number(c.arrecadado) || 0) / c.meta * 100) : 0);
+  const textoPorcento = (p) => `${numero(p, 1).replace(/,0$/, '')}%`;
+  function barra(p, grande) {
+    const largura = p <= 0 ? 0 : Math.min(100, Math.max(1, Math.round(p)));
+    return h('div.barra', { class: grande && 'barra-grande', role: 'progressbar', 'aria-label': 'Parte da meta já arrecadada', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': largura },
+      h(`span.w-${largura}`));
+  }
+
+  const TIPOS = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', svg: 'image/svg+xml', gif: 'image/gif' };
+  async function enderecoDaFoto(caminho, base) {
+    const blob = await pedir('GET', noRepo(`/git/blobs/${base.arquivos.get(caminho)}`), null, { cru: true });
+    const url = URL.createObjectURL(new Blob([blob], { type: TIPOS[caminho.split('.').pop().toLowerCase()] || 'image/jpeg' }));
+    fotosDaqui.set(caminho, url);
+    return url;
+  }
+  function foto(caminho, base, alt = '') {
+    const c = semBarra(caminho);
+    const img = h('img', { alt, width: 1200, height: 675, decoding: 'async' });
+    if (!/^img\/[A-Za-z0-9._/-]+$/.test(c)) return img;
+    img.addEventListener('error', async () => {
+      // O site ainda não tem esta foto: busca direto do GitHub.
+      if (fotosDaqui.has(c) || !base.arquivos.has(c) || !estado.chave) return;
+      try { img.src = await enderecoDaFoto(c, base); } catch { /* fica sem a miniatura */ }
+    });
+    img.src = fotosDaqui.get(c) || '../' + c;
+    return img;
+  }
+
+  const linkDaVaquinha = (id) => `${OFICIAL || new URL('../', location.href).href}c/${id}/`;
+  const linkDoWhatsapp = (c) => 'https://wa.me/?text=' + encodeURIComponent(`${c.titulo}. Conheça a história e ajude: ${linkDaVaquinha(c.id)}`);
+
+
+  // ================================================================ telas de entrada
+
+  // Quem chega pelo menu do site pode ter vindo só para doar.
+  const soParaQuemCuida = () => h('p.pn-visita', null, icone('coracao'), h('span', null, 'Esta página é só para quem cuida do site. ', h('a', { href: '../' }, 'Quer doar? Veja as vaquinhas.')));
+
+  function verDesligado() {
+    return h('section.pn-porta', null, caixaIcone('info'), titulo('O painel ainda não está ligado'),
+      h('p', null, 'Ele começa a funcionar quando o site estiver publicado no GitHub.'),
+      h('p', null, h('a', { href: '../' }, 'Ver o site')));
+  }
+
+  function verCopia() {
+    return h('section.pn-porta', null, caixaIcone('alerta', 'pn-caixa-alerta'), titulo('Este não é o painel verdadeiro'),
+      h('p', null, 'Não digite a sua chave nem a sua senha aqui. Feche esta página e abra o painel pelo endereço do seu site.'),
+      OFICIAL && h('p', null, h('a', { href: OFICIAL + 'painel/', target: '_top', rel: 'noopener' }, OFICIAL.replace('https://', '') + 'painel')));
+  }
+
+  function verChaveVencida() {
+    return h('section.pn-porta', null, caixaIcone('chave', 'pn-caixa-alerta'), titulo('A chave do GitHub não vale mais'),
+      h('p', null, 'Ela venceu ou foi apagada. O site continua no ar e o que você começou a escrever está guardado.'),
+      h('p', null, 'Para voltar a mexer nas vaquinhas, crie outra chave. É igual à primeira vez.'),
+      h('div.pn-botoes', null, botao('Criar outra chave', { classe: 'botao-cheio', onclick: recomecar }), botao('Tentar de novo', { onclick: rotear })));
+  }
+
+  const paginaDaChave = () => {
+    const p = new URLSearchParams({ name: `Painel ${NOME}`.slice(0, 40), description: 'Chave do painel do site. Só mexe neste site.',
+      target_name: CONTA, expires_in: String(DIAS_DA_CHAVE), contents: 'write', actions: 'read' });
+    return `${GITHUB}/settings/personal-access-tokens/new?${p}`;
+  };
+  const CHAVES_CRIADAS = `${GITHUB}/settings/personal-access-tokens`;
+
+  // Confere se a chave é do tipo certo e se consegue gravar no repositório do site.
+  async function testarChave(texto) {
+    const chave = (/github_pat_[A-Za-z0-9_]{20,}/.exec(texto) || [])[0];
+    if (!chave) {
+      throw new Falha('campo', /\bgh[pousr]_/.test(texto)
+        ? 'Esta chave é do tipo antigo, que abre a conta inteira. Crie outra pelo botão do passo 1.'
+        : 'A chave começa com github_pat_. Copie de novo, inteira, e cole aqui.');
+    }
+    const opcoes = { chave };
+    let eu;
+    try { eu = await pedir('GET', '/user', null, opcoes); } catch (erro) {
+      if (erro.tipo === 'chave') throw new Falha('campo', 'O GitHub não reconheceu esta chave. Copie de novo, inteira, e cole aqui.');
+      throw erro;
+    }
+    try {
+      await pedir('POST', noRepo('/git/blobs'), { content: 'teste do painel', encoding: 'utf-8' }, opcoes);
+    } catch (erro) {
+      if (erro.codigo !== 403 && erro.codigo !== 404) throw erro;
+      throw new Falha('campo', eu.login.toLowerCase() !== CONTA.toLowerCase()
+        ? `Esta chave é da conta ${eu.login}, e o site é da conta ${CONTA}. Entre na conta certa e crie outra.`
+        : `Esta chave não consegue mexer no site. Crie outra e, em Repository access, marque Only select repositories e escolha ${NOME_DO_REPO}.`);
+    }
+    return { chave, login: eu.login, id: eu.id, criada: new Date().toISOString() };
+  }
+
+  function destrancar(segredo) {
+    Object.assign(estado, { chave: segredo.chave, login: segredo.login, criada: segredo.criada, toque: Date.now(),
+      // Com este e-mail o GitHub liga a mudança à conta sem mostrar o e-mail verdadeiro para todo mundo.
+      autor: { name: segredo.login, email: `${segredo.id}+${segredo.login}@users.noreply.github.com` } });
+  }
+
+  function verPrimeiroAcesso() {
+    let segredo = null;
+    const iphone = (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) && !navigator.standalone;
+    const chave = campo('Chave do GitHub', { placeholder: 'github_pat_…', spellcheck: 'false', autocapitalize: 'off', dica: 'Cole aqui o código que você copiou.' });
+    const senha = campo('Senha do painel', { type: 'password', autocomplete: 'new-password', dica: 'Pelo menos 8 letras ou números. Três palavras que só você sabe funcionam bem.' });
+    const repetir = campo('Repita a senha', { type: 'password', autocomplete: 'new-password' });
+    const passo = (n, nome, ...conteudo) => h('li.pn-passo', null, h('span.pn-passo-numero', { 'aria-hidden': 'true' }, String(n)),
+      h('div.pn-passo-corpo', null, h('h2', null, nome), conteudo));
+    const segundo = passo(2, 'Cole a chave aqui', h('form', { novalidate: true, onsubmit: conferir }, chave.el,
+      h('div.pn-botoes', null, botao('Conferir a chave', { type: 'submit', classe: 'botao-cheio' }))));
+    const terceiro = passo(3, 'Crie a senha do painel',
+      h('p', null, 'É ela que você vai digitar para entrar neste aparelho.'),
+      h('form', { novalidate: true, onsubmit: criar }, h('input', { type: 'text', autocomplete: 'username', value: `Painel ${NOME}`, hidden: true, tabindex: '-1' }),
+        senha.el, repetir.el, h('div.pn-botoes', null, botao('Entrar no painel', { type: 'submit', classe: 'botao-cheio' }))));
+    terceiro.classList.add('pn-passo-fechado');
+
+    async function conferir(ev) {
+      ev.preventDefault();
+      await comBotao(ev.target.querySelector('button'), async (dizer) => {
+        dizer('Conferindo…');
+        try { segredo = await testarChave(chave.entrada.value); } catch (erro) {
+          if (erro.tipo !== 'campo') throw erro;
+          chave.errar(erro.message);
+          chave.entrada.focus();
+          return;
+        }
+        chave.valor = '';
+        trocar(segundo.querySelector('.pn-passo-corpo'), h('h2', null, 'Chave conferida'),
+          h('p.pn-certo', null, icone('check'), h('span', null, `Ela funciona com o site da conta ${segredo.login}.`)));
+        segundo.classList.add('pn-passo-feito');
+        terceiro.classList.remove('pn-passo-fechado');
+        senha.entrada.focus();
+      });
+    }
+
+    async function criar(ev) {
+      ev.preventDefault();
+      if (!segredo) { chave.errar('Primeiro cole a chave do GitHub.'); chave.entrada.focus(); return; }
+      if (!senha.errar(senhaFraca(senha.entrada.value))) { senha.entrada.focus(); return; }
+      if (!repetir.errar(repetir.entrada.value === senha.entrada.value ? '' : 'As duas senhas estão diferentes.')) { repetir.entrada.focus(); return; }
+      await comBotao(ev.target.querySelector('button'), async (dizer) => {
+        dizer('Guardando…');
+        if (!await fecharCofre(senha.entrada.value, segredo)) {
+          throw new Falha('guardar', 'Este navegador não está guardando dados. Se a janela for anônima, abra o painel numa janela normal.');
+        }
+        if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+        destrancar(segredo);
+        rotear();
+      });
+    }
+
+    return h('section.pn-porta.pn-porta-larga', null, soParaQuemCuida(), caixaIcone('chave'), titulo('Ligar este aparelho ao site'),
+      h('p', null, 'Só precisa fazer isto uma vez em cada celular ou computador.'),
+      iphone && h('div.pn-nota', null, icone('info'), h('p', null, frase('**No iPhone, comece por aqui:** toque em Compartilhar e em **Adicionar à Tela de Início**. Depois abra o painel pelo ícone novo e faça os passos por lá. Sem isso, o iPhone apaga a sua chave quando você passa uns dias sem entrar.'))),
+      h('ol.pn-passos', null,
+        passo(1, 'Crie a chave no GitHub',
+          h('p', null, 'A chave é um código comprido que deixa este painel mexer só no seu site.'),
+          h('ol.pn-lista', null,
+            h('li', null, frase('Abra o GitHub pelo botão abaixo e entre com a conta '), h('strong', null, CONTA), '.'),
+            h('li', null, frase('Em **Repository access**, marque **Only select repositories** e escolha '), h('strong', null, NOME_DO_REPO), '.'),
+            h('li', null, frase('Não mude mais nada. No fim da página, toque em **Generate token** e confirme.')),
+            h('li', null, frase('Copie o código que aparece. Ele começa com **github_pat_**.'))),
+          h('div.pn-botoes', null, linkFora('Abrir o GitHub', paginaDaChave(), { classe: 'botao-cheio' }))),
+        segundo, terceiro),
+      h('p.dica', null, 'Ninguém precisa saber a sua chave nem a sua senha: nem o banco, nem o GitHub, nem quem fez o site.'));
+  }
+
+  function verEntrada() {
+    const senha = campo('Senha do painel', { type: 'password', autocomplete: 'current-password', autofocus: true });
+    const olho = h('button.pn-olho', { type: 'button', 'aria-label': 'Mostrar a senha', 'aria-pressed': 'false', onclick: () => {
+      const ver = senha.entrada.type === 'password';
+      senha.entrada.type = ver ? 'text' : 'password';
+      olho.setAttribute('aria-pressed', String(ver));
+      senha.entrada.focus();
+    } }, icone('olho'));
+    const moldura = h('div.pn-com-olho');
+    senha.entrada.before(moldura);
+    moldura.append(senha.entrada, olho);
+
+    async function entrar(ev) {
+      ev.preventDefault();
+      const erros = guardado(ERROS_DE_SENHA) || { n: 0, ate: 0 };
+      const falta = Math.ceil((erros.ate - Date.now()) / 1000);
+      if (falta > 0) { senha.errar(`Espere ${falta > 60 ? `${Math.ceil(falta / 60)} minutos` : `${falta} segundos`} para tentar de novo.`); return; }
+      if (!senha.entrada.value) { senha.errar('Digite a senha.'); senha.entrada.focus(); return; }
+      await comBotao(ev.target.querySelector('.botao'), async (dizer) => {
+        dizer('Abrindo…');
+        const segredo = await abrirCofre(senha.entrada.value);
+        if (segredo) {
+          guardar(ERROS_DE_SENHA, null);
+          destrancar(segredo);
+          rotear();
+          return;
+        }
+        erros.n += 1;
+        if (erros.n >= 10) {
+          esquecerAparelho();
+          mostrar(h('section.pn-porta', null, caixaIcone('alerta', 'pn-caixa-alerta'), titulo('A chave foi apagada deste aparelho'),
+            h('p', null, 'Foram 10 senhas erradas. Por segurança, é preciso fazer o primeiro acesso de novo. O site e as vaquinhas continuam iguais.'),
+            h('div.pn-botoes', null, botao('Fazer o primeiro acesso', { classe: 'botao-cheio', onclick: recomecar }))));
+          return;
+        }
+        if (erros.n >= 5) erros.ate = Date.now() + 30000 * 2 ** (erros.n - 5);
+        guardar(ERROS_DE_SENHA, erros);
+        senha.valor = '';
+        senha.errar(erros.n >= 5 ? `Senha errada. Mais ${10 - erros.n} erros e a chave guardada aqui é apagada.` : 'Senha errada.');
+        senha.entrada.focus();
+      });
+    }
+
+    return h('section.pn-porta', null, soParaQuemCuida(), caixaIcone('cadeado'), titulo('Entrar no painel'),
+      h('p', null, `Aqui você cuida das vaquinhas do site ${NOME}.`),
+      h('form', { novalidate: true, onsubmit: entrar }, h('input', { type: 'text', autocomplete: 'username', value: `Painel ${NOME}`, hidden: true, tabindex: '-1' }),
+        senha.el, h('div.pn-botoes', null, botao('Entrar', { type: 'submit', classe: 'botao-cheio botao-grande' }))),
+      h('p', null, h('button.link-botao', { type: 'button', onclick: async () => {
+        const sim = await perguntar('Esqueceu a senha?', ['A senha só existe na sua cabeça: não dá para recuperar. Mas é fácil resolver: você cria outra chave no GitHub e outra senha aqui.',
+          'Nada do site se perde.'], { sim: 'Fazer o primeiro acesso de novo' });
+        if (sim) recomecar();
+      } }, 'Esqueci a senha')));
+  }
+
+
+  // ================================================================ tela inicial
+
+  async function verInicio() {
+    const base = await carregar();
+    const todas = base.dados.campanhas;
+    const abertas = todas.filter(aberta), encerradas = todas.filter((c) => !aberta(c));
+    const soExemplos = todas.length > 0 && todas.every(ehExemplo);
+    const rascunho = lerRascunhos()[NOVA];
+    const dias = diasDaChave();
+    const lista = (nome, itens) => itens.length > 0 && h('section', null, h('h2.pn-secao', null, nome), h('div.pn-vaqs', null, itens.map((c) => cartao(c, base))));
+
+    return [
+      h('div.pn-cabeca', null, titulo('Suas vaquinhas'), h('a.botao.botao-cheio', { href: '#nova' }, icone('mais'), h('span', null, 'Nova vaquinha'))),
+      h('div.pn-colunas', null,
+        h('div.pn-principal', null,
+          quadroDaPublicacao(base),
+          dias <= 15 && h('div.pn-nota', null, icone('chave'), h('div', null,
+            h('p', null, frase(`**A sua chave do GitHub vence ${dias > 1 ? `em ${dias} dias` : 'hoje ou amanhã'}.** Crie outra para o painel não parar.`)),
+            botao('Trocar a chave agora', { classe: 'botao-fantasma botao-pequeno', onclick: async () => {
+              if (await perguntar('Trocar a chave', 'Você cria outra chave no GitHub e outra senha para este aparelho. O site continua igual.', { sim: 'Trocar agora' })) recomecar();
+            } }))),
+          rascunho && h('div.pn-nota', null, icone('lapis'), h('div', null,
+            h('p', null, 'Você começou uma vaquinha e não publicou: ', h('strong', null, rascunho.campos.titulo || 'sem título ainda'), '.'),
+            h('div.pn-botoes', null, h('a.botao.botao-fantasma.botao-pequeno', { href: '#nova' }, h('span', null, 'Continuar')),
+              botao('Jogar fora', { classe: 'botao-fantasma botao-pequeno', onclick: async () => {
+                if (await perguntar('Jogar fora o rascunho?', 'O que você escreveu nesta vaquinha se perde.', { sim: 'Jogar fora', perigo: true })) { apagarRascunho(NOVA); rotear(); }
+              } })))),
+          soExemplos && h('div.pn-nota', null, icone('info'), h('p', null, frase('Estas são só **exemplos**, para você ver como fica. Elas não recebem dinheiro e saem sozinhas quando você publicar a primeira vaquinha de verdade.'))),
+          !todas.length && h('div.vazio-cartao', null, caixaIcone('coracao'), h('p', null, frase('**Nenhuma vaquinha ainda.** Toque em Nova vaquinha para começar.'))),
+          lista('Abertas', abertas), lista('Encerradas', encerradas)),
+        h('nav.pn-atalhos', { 'aria-label': 'Mais' },
+          atalho('site', 'ajustes', 'Dados do site', 'Nome, frase de abertura e contatos'),
+          atalho('historico', 'historico', 'Histórico', 'Veja o que mudou e volte atrás'),
+          atalho('ajuda', 'ajuda', 'Ajuda', 'Dúvidas, celular perdido e golpes'),
+          h('a.pn-atalho', { href: '../', target: '_blank', rel: 'noopener' }, caixaIcone('abrir'), h('span', null, h('strong', null, 'Ver o site'), h('small', null, 'Como as pessoas veem')))))];
+  }
+
+  const atalho = (rota, figura, nome, texto) => h('a.pn-atalho', { href: '#' + rota }, caixaIcone(figura), h('span', null, h('strong', null, nome), h('small', null, texto)));
+
+  function cartao(c, base) {
+    const exemplo = ehExemplo(c);
+    const p = porcento(c);
+    return h('article.pn-vaq', null,
+      h('div.pn-vaq-foto', null, foto(c.capa, base)),
+      h('div.pn-vaq-corpo', null,
+        h('h3', null, c.titulo),
+        exemplo && h('span.selo.selo-exemplo', null, 'Exemplo'),
+        barra(p),
+        h('p.pn-vaq-valor', null, h('strong', null, reais(Number(c.arrecadado) || 0)), ` de ${reais(Number(c.meta) || 0)}`),
+        h('p.pn-vaq-nota', null, `${textoPorcento(p)} da meta · ${plural(Number(c.doacoes) || 0, 'doação', 'doações')}`, h('br'), `Conferido em ${dataBr(c.atualizado_em)}`)),
+      !exemplo && h('div.pn-vaq-acoes', null,
+        aberta(c) && botao('Atualizar valor', { classe: 'botao-cheio botao-pequeno', onclick: () => atualizarValor(c) }),
+        h('a.botao.botao-fantasma.botao-pequeno', { href: `#editar/${c.id}` }, icone('lapis'), h('span', null, 'Editar')),
+        h('button.botao.botao-fantasma.botao-pequeno.pn-mais', { type: 'button', 'aria-label': `Mais opções de ${c.titulo}`, onclick: () => maisOpcoes(c, base) }, icone('opcoes'))));
+  }
+
+  // Depois de gravar: volta para o começo, onde o quadro acompanha a publicação.
+  function depoisDeEnviar(sha, ultima) {
+    if (!sha) { V.avisar('Nada mudou.'); return; }
+    estado.ultima = { sha, ...ultima };
+    if (location.hash === '#inicio' || !location.hash) rotear(); else location.hash = 'inicio';
+  }
+
+  const achar = (dados, id) => {
+    const c = dados.campanhas.find((x) => x.id === id && !ehExemplo(x));
+    if (!c) throw new Falha('conflito', 'Esta vaquinha não existe mais. Ela pode ter sido apagada em outro aparelho.');
+    return c;
+  };
+
+  function atualizarValor(c) {
+    const hoje = diaIso(new Date());
+    let somar = true;
+    const valor = campo('', { dinheiro: true, placeholder: '0,00' });
+    const doacoes = campo('', { inputmode: 'numeric', placeholder: '0', max: 7 });
+    const dia = campo('Conferido no extrato em', { type: 'date', valor: hoje, max: null });
+    dia.entrada.max = hoje;
+    const resultado = h('p.pn-resultado', { 'aria-live': 'polite' });
+    const conta1 = Number(c.arrecadado) || 0, conta2 = Number(c.doacoes) || 0;
+    const quantas = () => parseInt(doacoes.entrada.value.replace(/\D/g, ''), 10) || 0;
+    const novo = () => (somar ? [centavos(conta1 + valor.numero), conta2 + quantas()] : [valor.numero, quantas()]);
+    function atualizar() {
+      valor.el.querySelector('label span').textContent = somar ? 'Quanto entrou' : 'Total arrecadado até agora';
+      doacoes.el.querySelector('label span').textContent = somar ? 'Quantas doações entraram' : 'Total de doações até agora';
+      const [total, n] = novo();
+      const digitou = limpo(valor.entrada.value) || limpo(doacoes.entrada.value);
+      trocar(resultado, digitou ? [icone('seguir'), h('span', null, 'Vai ficar ', h('strong', null, reais(total)), ` em ${plural(n, 'doação', 'doações')}.`,
+        total < conta1 && ' É menos do que está no site agora: confira antes.')] : [icone('info'), h('span', null, `Agora o site mostra ${reais(conta1)} em ${plural(conta2, 'doação', 'doações')}.`)]);
+    }
+    const modo = (texto, vale) => h('label.pn-aba', null, h('input', { type: 'radio', name: 'pn-modo', checked: somar === vale, onchange: () => {
+      somar = vale;
+      valor.valor = vale ? '' : numero(conta1);
+      doacoes.valor = vale ? '' : String(conta2);
+      valor.errar('');
+      atualizar();
+    } }), h('span', null, texto));
+    [valor, doacoes].forEach((x) => x.entrada.addEventListener('input', atualizar));
+    atualizar();
+
+    janela('Atualizar valor', (fechar) => h('form', { novalidate: true, onsubmit: async (ev) => {
+      ev.preventDefault();
+      if (!limpo(valor.entrada.value)) { valor.errar('Digite o valor que está no extrato.'); valor.entrada.focus(); return; }
+      if (somar && !valor.numero) { valor.errar('O valor precisa ser maior que zero.'); valor.entrada.focus(); return; }
+      if (!/^\d{4}-\d\d-\d\d$/.test(dia.entrada.value) || dia.entrada.value > hoje) { dia.errar('Escolha o dia em que você olhou o extrato.'); return; }
+      const eraSoma = somar, soma = valor.numero, mais = quantas(), conferido = dia.entrada.value;
+      await comBotao(ev.target.querySelector('.botao'), async (andamento) => {
+        const sha = await enviar({ mensagem: `Valor atualizado: ${c.titulo}`, andamento, aplicar: (dados) => {
+          const atual = achar(dados, c.id);
+          atual.arrecadado = eraSoma ? centavos((Number(atual.arrecadado) || 0) + soma) : soma;
+          atual.doacoes = eraSoma ? (Number(atual.doacoes) || 0) + mais : mais;
+          atual.atualizado_em = conferido;
+        } });
+        fechar();
+        depoisDeEnviar(sha, { id: c.id, titulo: c.titulo, texto: 'Valor atualizado' });
+      });
+    } },
+    h('p.dialogo-campanha', null, c.titulo),
+    h('div.pn-abas', { role: 'radiogroup', 'aria-label': 'Como você quer digitar' }, modo('Somar novas', true), modo('Digitar o total', false)),
+    h('div.pn-par', null, valor.el, doacoes.el), dia.el, resultado,
+    h('p.dica', null, 'Use sempre o que está no extrato da conta: é esse valor que as pessoas vão ver.'),
+    h('div.pn-botoes', null, botao('Publicar o valor', { type: 'submit', classe: 'botao-cheio botao-grande' }))));
+  }
+
+  async function maisOpcoes(c, base) {
+    const primeira = base.dados.campanhas.filter((x) => aberta(x))[0];
+    const opcao = (figura, texto, props) => h(props.href ? 'a.pn-opcao-menu' : 'button.pn-opcao-menu', props.href ? { target: '_blank', rel: 'noopener', ...props } : { type: 'button', ...props }, icone(figura), h('span', null, texto));
+    const escolha = await janela(c.titulo, (fechar) => h('div.pn-menu', null,
+      opcao('abrir', 'Ver no site', { href: `../c/${c.id}/` }),
+      opcao('link', 'Copiar o link', { onclick: () => V.copiar(linkDaVaquinha(c.id), null, 'Link copiado!') }),
+      opcao('whatsapp', 'Mandar no WhatsApp', { href: linkDoWhatsapp(c) }),
+      aberta(c) && c !== primeira && opcao('estrela', 'Colocar em destaque', { onclick: () => fechar('destaque') }),
+      aberta(c) ? opcao('check', 'Encerrar a vaquinha', { onclick: () => fechar('encerrar') }) : opcao('coracao', 'Abrir de novo', { onclick: () => fechar('reabrir') }),
+      opcao('lixeira', 'Apagar', { class: 'pn-opcao-perigo', onclick: () => fechar('apagar') })));
+
+    const mudar = async (mensagem, texto, aplicar) => {
+      mostrar(carregando('Gravando…'));
+      try { depoisDeEnviar(await enviar({ mensagem: `${mensagem}: ${c.titulo}`, aplicar }), { id: c.id, titulo: c.titulo, texto }); } catch (erro) { rotear(); mostrarFalha(erro); }
+    };
+    if (escolha === 'destaque') {
+      mudar('Vaquinha em destaque', 'Vaquinha em destaque', (dados) => { const x = achar(dados, c.id); dados.campanhas = [x, ...dados.campanhas.filter((y) => y !== x)]; });
+    } else if (escolha === 'encerrar') {
+      if (await perguntar('Encerrar a vaquinha?', ['O botão de doar sai da página. Ela continua no ar como **Concluída**, mostrando quanto foi arrecadado.',
+        `O valor final vai ficar **${reais(Number(c.arrecadado) || 0)}**. Se ainda falta somar alguma doação, atualize o valor antes.`], { sim: 'Encerrar' })) {
+        mudar('Vaquinha encerrada', 'Vaquinha encerrada', (dados) => { achar(dados, c.id).status = 'encerrada'; });
+      }
+    } else if (escolha === 'reabrir') {
+      const contas = destinos(c);
+      if (!contas.length) { location.hash = `editar/${c.id}`; V.avisar('Diga como as pessoas vão doar antes de abrir de novo.'); return; }
+      if (await perguntar('Abrir de novo?', ['As pessoas vão poder doar outra vez. O dinheiro vai para:', ...contas.map(([onde, quem]) => h('code.pn-chave', null, `${onde} · ${quem}`))], { sim: 'Abrir de novo' })) {
+        mudar('Vaquinha aberta de novo', 'Vaquinha aberta de novo', (dados) => { achar(dados, c.id).status = 'aberta'; });
+      }
+    } else if (escolha === 'apagar') {
+      const sim = await janela('Apagar a vaquinha?', (fechar) => [
+        h('p', null, frase('A página sai do ar, e quem abrir o link vai ver um aviso de que ela não existe. Quem doou pode estranhar.')),
+        aberta(c) && h('p', null, frase('Se a vaquinha só terminou, prefira **encerrar**: a página fica no ar mostrando o resultado.')),
+        h('div.pn-botoes', null, aberta(c) && botao('Encerrar em vez de apagar', { classe: 'botao-cheio', onclick: () => fechar('encerrar') }),
+          botao('Apagar mesmo assim', { classe: 'pn-perigo', onclick: () => fechar('apagar') }))]);
+      if (sim === 'encerrar') mudar('Vaquinha encerrada', 'Vaquinha encerrada', (dados) => { achar(dados, c.id).status = 'encerrada'; });
+      if (sim === 'apagar') mudar('Vaquinha apagada', 'Vaquinha apagada', (dados) => { const x = achar(dados, c.id); dados.campanhas = dados.campanhas.filter((y) => y !== x); });
+    }
+  }
+
+
+  // ================================================================ quadro da publicação
+
+  function quadroDaPublicacao(base) {
+    const quadro = h('section.pn-quadro', { 'aria-live': 'polite', 'aria-label': 'Publicação do site' });
+    const minha = estado.ultima && estado.ultima.sha === base.sha ? estado.ultima : null;
+    const inicio = minha ? estado.enviadoEm : 0;
+    let relogio = 0, parou = false, antes = '', falhas = 0;
+
+    function desenhar(s) {
+      const como = JSON.stringify(s);
+      if (como === antes) return;
+      antes = como;
+      quadro.className = 'pn-quadro pn-quadro-' + ({ 'no-ar': minha ? 'certo' : 'calmo', espera: 'espera', presa: 'espera', erro: 'erro', recusada: 'erro', interrompida: 'erro' }[s.fase] || 'andando');
+      const nome = minha ? minha.texto : 'Última mudança';
+      const passos = (n) => h('ol.pn-andamento', null, ['Mudança enviada', 'GitHub confere e monta o site', 'No ar'].map((t, i) => h('li', { class: i < n ? 'feito' : i === n ? 'agora' : '' }, h('span.pn-ponto', { 'aria-hidden': 'true' }, i < n ? icone('check') : i === n && girando()), t)));
+      if (s.fase === 'no-ar') {
+        if (!minha) trocar(quadro, icone('check'), h('p', null, `Tudo no ar. Última mudança ${quandoFoi(base.quando)}.`));
+        else {
+          const viva = base.dados.campanhas.find((c) => c.id === minha.id);
+          trocar(quadro, icone('check'), h('div', null, h('h2', null, 'Está no ar!'), h('p', null, `${nome}${minha.titulo ? ': ' + minha.titulo : ''}.`),
+            h('div.pn-botoes', null, linkFora('Ver no site', `../${viva ? `c/${viva.id}/` : ''}?v=${base.sha.slice(0, 7)}`, { classe: 'botao-cheio botao-pequeno' }),
+              viva && aberta(viva) && linkFora('Mandar no WhatsApp', linkDoWhatsapp(viva), { icone: 'whatsapp', classe: 'botao-fantasma botao-pequeno' }))));
+        }
+      } else if (s.fase === 'espera') {
+        trocar(quadro, icone('escudo'), h('div', null, h('h2', null, 'Falta a sua confirmação'),
+          h('p', null, 'Esta mudança só vai ao ar depois que você confirmar na sua conta do GitHub. É a proteção contra golpe: quem pegar a senha do painel não consegue trocar para onde vai o dinheiro.'),
+          s.itens.length > 0 && [h('p', null, h('strong', null, 'O que você vai confirmar:')), h('ul.pn-confirmar', null, s.itens.map((t) => h('li', null, t)))],
+          h('p', null, frase(`Na página que abrir, toque em **Review deployments**, marque **${AMBIENTE}** e toque em **Approve and deploy**.`)),
+          h('div.pn-botoes', null, linkFora('Confirmar no GitHub', s.link, { classe: 'botao-cheio' }), botao('Não fui eu, ou desisti', { onclick: desfazer }))));
+      } else if (s.fase === 'presa') {
+        trocar(quadro, icone('escudo'), h('div', null, h('h2', null, 'Uma publicação anterior está na frente'),
+          h('p', null, 'Ela ficou esperando a sua confirmação e segura esta. Nada se perde: a mudança mais nova já leva as de antes.'),
+          h('p', null, frase(`Na página que abrir, toque em **Review deployments**, marque **${AMBIENTE}** e toque em **Reject**.`)),
+          h('div.pn-botoes', null, linkFora('Liberar no GitHub', s.link, { classe: 'botao-cheio' }))));
+      } else if (s.fase === 'erro') {
+        trocar(quadro, icone('alerta'), h('div', null, h('h2', null, 'Não foi publicado'),
+          h('p', null, 'O site continua no ar como estava antes. ', s.erros.length ? 'O GitHub encontrou isto:' : 'O GitHub não disse o motivo aqui.'),
+          s.erros.length > 0 && h('ul.pn-confirmar', null, s.erros.map((t) => h('li', null, t))),
+          h('div.pn-botoes', null, botao('Tentar de novo', { classe: 'botao-cheio', onclick: deNovo }), botao('Desfazer a mudança', { onclick: desfazer }), linkFora('Ver no GitHub', s.link))));
+      } else if (s.fase === 'recusada') {
+        trocar(quadro, icone('alerta'), h('div', null, h('h2', null, 'Mudança recusada'),
+          h('p', null, 'Ela não foi para o ar, mas continua guardada e vai junto na próxima publicação. Desfaça para o painel voltar a ficar igual ao site.'),
+          h('div.pn-botoes', null, botao('Desfazer a mudança', { classe: 'botao-cheio', onclick: desfazer }), botao('Pedir a confirmação de novo', { onclick: deNovo }))));
+      } else if (s.fase === 'interrompida') {
+        trocar(quadro, icone('alerta'), h('div', null, h('h2', null, 'A publicação foi interrompida'), h('p', null, 'O site continua no ar como estava antes.'),
+          h('div.pn-botoes', null, botao('Publicar de novo', { classe: 'botao-cheio', onclick: deNovo }))));
+      } else if (s.fase === 'sem-notícia') {
+        trocar(quadro, icone('info'), h('p', null, `Última mudança ${quandoFoi(base.quando)}.`));
+      } else {
+        trocar(quadro, h('div', null, h('h2', null, `${nome}: indo para o ar`), passos(1),
+          h('p.dica', null, s.demora ? ['Está demorando mais que o normal. ', h('a', { href: s.link, target: '_blank', rel: 'noopener' }, 'Ver no GitHub')] : 'Pode levar alguns minutos. Você já pode fechar o painel: a publicação continua sozinha.')));
+      }
+    }
+
+    async function deNovo(ev) {
+      await comBotao(ev.currentTarget, async (andamento) => {
+        const sha = await enviar({ mensagem: 'Publicar de novo', igual: true, andamento });
+        depoisDeEnviar(sha, { ...(minha || {}), texto: (minha && minha.texto) || 'Publicação refeita', sha });
+      });
+    }
+
+    async function desfazer(ev) {
+      await comBotao(ev.currentTarget, async (andamento) => {
+        andamento('Procurando…');
+        const noAr = await versaoNoAr();
+        if (!noAr) throw new Falha('dados', 'O site ainda não foi publicado nenhuma vez, então não há para onde voltar.');
+        const sim = await perguntar('Desfazer a mudança?', ['O painel volta a ficar igual ao site que está no ar agora.',
+          'Se não foi você que fez esta mudança, alguém pode estar com a sua chave: depois de desfazer, abra a Ajuda e veja **Perdi o celular ou desconfio de alguém**.'], { sim: 'Desfazer' });
+        if (sim) await restaurar(noAr, 'Mudança desfeita', andamento);
+      });
+    }
+
+    async function olhar() {
+      clearTimeout(relogio);
+      let s;
+      try {
+        s = await situacao(base.sha);
+        falhas = 0;
+      } catch (erro) {
+        if (parou) return;
+        if (erro.tipo === 'chave') { mostrarFalha(erro); return; }
+        falhas += 1;
+        if (falhas < 5) { relogio = setTimeout(olhar, 8000 * falhas); return; }
+        s = { fase: 'sem-notícia' };
+      }
+      if (parou) return;
+      const idade = Date.now() - new Date(inicio || base.quando);
+      // Sem nenhuma rodada para uma mudança antiga: o GitHub já apagou o registro dela.
+      if (s.fase === 'fila' && !s.itens && idade > 864e5) s = { fase: 'sem-notícia' };
+      if (idade > 8 * 60000) s.demora = true;
+      desenhar(s);
+      if (['fila', 'montando', 'publicando', 'espera', 'presa'].includes(s.fase)) relogio = setTimeout(olhar, document.hidden ? 30000 : s.fase === 'espera' ? 8000 : 5000);
+    }
+    const aoVoltar = () => { if (!document.hidden && relogio) olhar(); };
+    if (minha) desenhar({ fase: 'fila' }); else trocar(quadro, carregando('Vendo se está tudo no ar…'));
+    paraLigar.push(() => {
+      if (!quadro.isConnected) return;
+      document.addEventListener('visibilitychange', aoVoltar);
+      limpezas.push(() => { parou = true; clearTimeout(relogio); document.removeEventListener('visibilitychange', aoVoltar); });
+      olhar();
+    });
+    return quadro;
+  }
+
+
+  // ================================================================ foto
+
+  const FOTO_L = 1600, FOTO_A = 900, FOTO_KB = 400;
+
+  // Escolher, arrastar e aproximar. A foto sai daqui refeita, em JPEG, sem os dados escondidos do celular
+  // (onde foi tirada, aparelho, data). atual = { url } da foto que já existe, ou { b64 } de um rascunho.
+  function editorDeFoto(atual, aoMudar) {
+    let imagem = null, zoom = 1, cx = 0.5, cy = 0.4, nova = null, url = (atual && atual.url) || '', fazendo = null;
+    const dedos = new Map();
+    const quadro = h('canvas.pn-foto-quadro', { width: 1200, height: 675, tabindex: '0', role: 'img', 'aria-label': 'Foto da vaquinha. Use as setas para ajustar.', hidden: true });
+    const parada = h('img.pn-foto-quadro', { alt: 'Foto atual', width: 1200, height: 675, hidden: true });
+    const arquivo = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: () => { if (arquivo.files[0]) abrir(arquivo.files[0]); arquivo.value = ''; } });
+    const escolher = h('button.pn-foto-escolher', { type: 'button', onclick: () => arquivo.click() }, icone('camera'), h('span', null, h('strong', null, 'Escolher a foto'), h('small', null, 'Deitada fica melhor')));
+    const trocarFoto = botao('Trocar a foto', { icone: 'camera', classe: 'botao-fantasma botao-pequeno', onclick: () => arquivo.click() });
+    const controle = h('input.pn-zoom', { type: 'range', min: '1', max: '4', step: '0.01', value: '1', 'aria-label': 'Aproximar a foto', oninput: () => { zoom = Number(controle.value); desenhar(); } });
+    const ajustes = h('div.pn-foto-ajustes', { hidden: true }, h('p.dica', null, 'Arraste a foto para escolher o que aparece. Aproxime aqui:'), controle);
+    const nota = h('p.dica', { hidden: true });
+    const erro = h('p.dica.erro', { hidden: true, role: 'alert' });
+    const lugar = h('div.pn-foto', null, escolher, parada, quadro);
+    const el = h('div.pn-campo', null, lugar, ajustes, h('div.pn-botoes', null, trocarFoto), nota, erro, arquivo);
+    const errar = (texto) => { erro.hidden = !texto; erro.textContent = texto || ''; escolher.classList.toggle('pn-foto-falta', !!texto); return !texto; };
+
+    function arrumar() {
+      escolher.hidden = !!(imagem || url);
+      quadro.hidden = ajustes.hidden = !imagem;
+      parada.hidden = !!imagem || !url;
+      trocarFoto.hidden = !(imagem || url);
+      if (!imagem && url) parada.src = url;
+    }
+
+    function recorte() {
+      const iw = imagem.naturalWidth, ih = imagem.naturalHeight;
+      const escala = Math.max(FOTO_L / iw, FOTO_A / ih) * zoom;
+      const w = FOTO_L / escala, a = FOTO_A / escala;
+      cx = Math.min(1 - w / iw / 2, Math.max(w / iw / 2, cx));
+      cy = Math.min(1 - a / ih / 2, Math.max(a / ih / 2, cy));
+      return { x: cx * iw - w / 2, y: cy * ih - a / 2, w, a };
+    }
+
+    function pintar(tela2d, L, A) {
+      const r = recorte();
+      const c = tela2d.getContext('2d');
+      c.fillStyle = '#fff';
+      c.fillRect(0, 0, L, A);
+      c.imageSmoothingQuality = 'high';
+      c.drawImage(imagem, r.x, r.y, r.w, r.a, 0, 0, L, A);
+      return r;
+    }
+
+    const gerarDepois = pausado(450, () => { fazendo = gerar(); });
+    function desenhar() { pintar(quadro, quadro.width, quadro.height); nova = null; gerarDepois(); }
+
+    async function gerar() {
+      const r = recorte();
+      const L = Math.round(Math.min(FOTO_L, Math.max(1200, r.w))), A = Math.round(L * 9 / 16);
+      const pronta = document.createElement('canvas');
+      pronta.width = L;
+      pronta.height = A;
+      pintar(pronta, L, A);
+      let blob = null;
+      for (let q = 0.86; q >= 0.46; q -= 0.08) {
+        blob = await new Promise((ok) => pronta.toBlob(ok, 'image/jpeg', q));
+        if (blob && blob.size <= FOTO_KB * 1024) break;
+      }
+      if (!blob) throw new Falha('foto', 'Este navegador não conseguiu preparar a foto.');
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const resumo = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      if (url && url.startsWith('blob:')) URL.revokeObjectURL(url);
+      url = URL.createObjectURL(blob);
+      nova = { b64: paraB64(bytes), nome: `capa-${[...resumo.subarray(0, 5)].map((b) => b.toString(16).padStart(2, '0')).join('')}.jpg`, url };
+      aoMudar();
+      return nova;
+    }
+
+    async function abrir(f) {
+      errar('');
+      const endereco = URL.createObjectURL(f);
+      const img = new Image();
+      try {
+        img.src = endereco;
+        await img.decode();
+        if (!img.naturalWidth) throw new Error('vazia');
+      } catch {
+        URL.revokeObjectURL(endereco);
+        errar('Não consegui abrir esta foto. Um jeito que funciona: tire um print dela e escolha o print.');
+        return;
+      }
+      imagem = img;
+      [zoom, cx, cy] = [1, 0.5, 0.4];
+      controle.value = '1';
+      const pequena = Math.min(img.naturalWidth, img.naturalHeight * 16 / 9) < 900;
+      nota.hidden = !pequena;
+      nota.textContent = pequena ? 'Esta foto é pequena e pode ficar borrada. Se tiver uma maior, troque.' : '';
+      desenhar();
+      arrumar();
+    }
+
+    const mover = (dx, dy) => { const r = recorte(); cx -= dx * r.w / imagem.naturalWidth; cy -= dy * r.a / imagem.naturalHeight; desenhar(); };
+    quadro.addEventListener('pointerdown', (ev) => { dedos.set(ev.pointerId, [ev.clientX, ev.clientY]); quadro.setPointerCapture(ev.pointerId); });
+    quadro.addEventListener('pointermove', (ev) => {
+      if (!dedos.has(ev.pointerId)) return;
+      const lado = quadro.getBoundingClientRect();
+      const antes = [...dedos.values()];
+      const [x, y] = dedos.get(ev.pointerId);
+      dedos.set(ev.pointerId, [ev.clientX, ev.clientY]);
+      if (dedos.size === 2) {
+        const depois = [...dedos.values()];
+        const vao = (p) => Math.hypot(p[0][0] - p[1][0], p[0][1] - p[1][1]) || 1;
+        zoom = Math.min(4, Math.max(1, zoom * vao(depois) / vao(antes)));
+        controle.value = String(zoom);
+      }
+      mover((ev.clientX - x) / lado.width / dedos.size, (ev.clientY - y) / lado.height / dedos.size);
+    });
+    for (const fim of ['pointerup', 'pointercancel']) quadro.addEventListener(fim, (ev) => dedos.delete(ev.pointerId));
+    quadro.addEventListener('keydown', (ev) => {
+      const passo = { ArrowLeft: [0.03, 0], ArrowRight: [-0.03, 0], ArrowUp: [0, 0.03], ArrowDown: [0, -0.03] }[ev.key];
+      if (passo) { ev.preventDefault(); mover(...passo); }
+    });
+
+    if (atual && atual.b64) {
+      nova = { b64: atual.b64, nome: atual.nome, url: URL.createObjectURL(new Blob([deB64(atual.b64)], { type: 'image/jpeg' })) };
+      url = nova.url;
+    }
+    arrumar();
+    return {
+      el, errar, entrada: escolher, abrir,
+      get tem() { return !!(imagem || url); },
+      get url() { return url; },
+      get nova() { return nova; },
+      // Espera a foto ficar pronta, se a pessoa acabou de mexer nela.
+      async pronta() { if (imagem && !nova) { if (fazendo) await fazendo; if (!nova) await gerar(); } return nova; },
+    };
+  }
+
+
+  // ================================================================ formulário da vaquinha
+
+  const lerRascunhos = () => guardado(RASCUNHOS) || {};
+  function guardarRascunho(id, dados) {
+    const todos = lerRascunhos();
+    todos[id] = { ...dados, quando: Date.now() };
+    const novos = Object.entries(todos).sort((a, b) => b[1].quando - a[1].quando).slice(0, 4);
+    return guardar(RASCUNHOS, Object.fromEntries(novos)) || guardar(RASCUNHOS, { [id]: todos[id] });
+  }
+  function apagarRascunho(id) {
+    const todos = lerRascunhos();
+    delete todos[id];
+    guardar(RASCUNHOS, Object.keys(todos).length ? todos : null);
+  }
+
+  const CAMPOS_DO_FORMULARIO = ['titulo', 'beneficiario', 'resumo', 'categoria', 'capa', 'capa_descricao', 'historia', 'meta', 'uso_do_dinheiro', 'pix', 'infinitepay'];
+  const NOMES_DOS_CAMPOS = { titulo: 'Título', beneficiario: 'Para quem é', resumo: 'Resumo', categoria: 'Tipo', capa: 'Foto', capa_descricao: 'Descrição da foto',
+    historia: 'História', meta: 'Meta', uso_do_dinheiro: 'Uso do dinheiro', pix: 'PIX', infinitepay: 'InfinitePay' };
+  const PARTES = { pix: ['chave', 'titular', 'cidade', 'relacao'], infinitepay: ['tag', 'titular'] };
+  // O campo como texto, para comparar: vazio e ausente são a mesma coisa.
+  function comoTexto(k, v) {
+    if (PARTES[k]) return JSON.stringify(PARTES[k].map((x) => limpo(v && v[x])));
+    return !v || (Array.isArray(v) && !v.length) ? '' : JSON.stringify(v);
+  }
+  const parteDoFormulario = (c) => CAMPOS_DO_FORMULARIO.map((k) => comoTexto(k, c[k])).join('|');
+
+  async function verFormulario(id) {
+    const base = await carregar();
+    const original = id ? achar(base.dados, id) : null;
+    const nome = id || NOVA;
+    const rascunho = lerRascunhos()[nome];
+    const v = rascunho ? rascunho.campos : original ? {
+      titulo: original.titulo, beneficiario: original.beneficiario, resumo: original.resumo, categoria: original.categoria,
+      descricao: original.capa_descricao, historia: (original.historia || []).join('\n\n'), meta: original.meta ? numero(Number(original.meta)) : '',
+      itens: (original.uso_do_dinheiro || []).map((i) => [i.item, i.valor ? numero(Number(i.valor)) : '']), pix: { ...original.pix }, infinitepay: { ...original.infinitepay },
+    } : {};
+
+    // ---- o básico
+    const t = {
+      titulo: campo('Título', { valor: v.titulo, max: 70, placeholder: 'Telhado novo para a casa da dona Maria', dica: 'Curto e direto: quem precisa e do quê.' }),
+      beneficiario: campo('Quem vai receber a ajuda', { valor: v.beneficiario, max: 60, placeholder: 'Dona Maria e os três netos' }),
+      resumo: campo('Resumo', { valor: v.resumo, max: 160, linhas: 2, dica: 'Uma ou duas frases. É o que aparece na lista e quando alguém manda o link.' }),
+    };
+    const outras = v.categoria && !CATEGORIAS.includes(v.categoria) ? [v.categoria] : [];
+    t.categoria = campo('Tipo', { opcoes: ['', ...CATEGORIAS, ...outras], valor: v.categoria || '' });
+    const endereco = h('p.pn-endereco', { hidden: !!id });
+    const usados = new Set(base.dados.campanhas.filter((c) => !ehExemplo(c)).map((c) => c.id));
+    const mostrarEndereco = () => {
+      if (id) return;
+      const vale = limpo(t.titulo.entrada.value);
+      endereco.hidden = !vale;
+      trocar(endereco, icone('link'), h('span', null, linkDaVaquinha(idDoTitulo(vale, usados)).replace(/^https?:\/\//, '')));
+    };
+    t.titulo.entrada.addEventListener('input', mostrarEndereco);
+    mostrarEndereco();
+
+    // ---- foto e história
+    const fotoAtual = original && !(rascunho && rascunho.foto) ? { url: fotosDaqui.get(semBarra(original.capa)) || '../' + semBarra(original.capa) } : rascunho && rascunho.foto;
+    const capa = editorDeFoto(fotoAtual, () => anotar());
+    if (fotoAtual && fotoAtual.url && !fotosDaqui.has(semBarra(original.capa))) {
+      const img = capa.el.querySelector('img');
+      img.addEventListener('error', () => enderecoDaFoto(semBarra(original.capa), base).then((u) => { img.src = u; }, () => {}), { once: true });
+    }
+    t.descricao = campo('O que aparece na foto', { valor: v.descricao, max: 120, opcional: true, placeholder: 'Casa de tijolo com o telhado quebrado', dica: 'Quem não enxerga ouve este texto no lugar da foto.' });
+    t.historia = campo('Conte a história', { valor: v.historia, linhas: 8, paragrafos: true, max: 6000, dica: 'Quem é a pessoa, o que aconteceu e o que muda com a ajuda. Deixe uma linha em branco para começar outro parágrafo.' });
+
+    // ---- meta e uso do dinheiro
+    t.meta = campo('Quanto precisa juntar', { valor: v.meta, dinheiro: true, placeholder: '0,00' });
+    const itens = [];
+    const soma = h('p.pn-soma', { hidden: true });
+    const listaDeItens = h('div.pn-itens');
+    const somaDosItens = () => centavos(itens.reduce((s, i) => s + i.valor.numero, 0));
+    function mostrarSoma() {
+      const total = somaDosItens();
+      soma.hidden = !total;
+      const igual = Math.abs(total - t.meta.numero) < 0.01;
+      trocar(soma, h('span', null, 'Soma dos itens: ', h('strong', null, reais(total))),
+        igual ? h('span.pn-certo', null, icone('check'), 'igual à meta') : botao('Usar como meta', { classe: 'botao-fantasma botao-pequeno', onclick: () => { t.meta.valor = numero(total); t.meta.errar(''); mostrarSoma(); anotar(); } }));
+    }
+    function novoItem(texto = '', valor = '', focar = false) {
+      const i = { nome: campo('Item', { valor: texto, max: 80, placeholder: 'Telhas e madeira' }), valor: campo('Valor', { valor, dinheiro: true, placeholder: '0,00' }) };
+      i.el = h('div.pn-item', null, i.nome.el, i.valor.el, h('button.pn-tirar', { type: 'button', 'aria-label': 'Tirar este item', onclick: () => { itens.splice(itens.indexOf(i), 1); i.el.remove(); mostrarSoma(); anotar(); } }, icone('lixeira')));
+      itens.push(i);
+      listaDeItens.append(i.el);
+      i.valor.entrada.addEventListener('input', mostrarSoma);
+      if (focar) i.nome.entrada.focus();
+    }
+    (v.itens || []).forEach(([a, b]) => novoItem(a, b));
+    t.meta.entrada.addEventListener('input', mostrarSoma);
+    mostrarSoma();
+    if (!id) {
+      t.arrecadado = campo('Quanto já juntou', { valor: v.arrecadado, dinheiro: true, opcional: true, placeholder: '0,00' });
+      t.doacoes = campo('Em quantas doações', { valor: v.doacoes, opcional: true, inputmode: 'numeric', max: 7, placeholder: '0' });
+    }
+
+    // ---- PIX e InfinitePay
+    const doacao = blocoDaDoacao(v, base, original, () => anotar());
+
+    // ---- autorização
+    const caixaAutorizou = h('input', { type: 'checkbox', checked: !!v.autorizou || !!id });
+    const erroAutorizou = h('p.dica.erro', { hidden: true, role: 'alert' }, 'Marque para continuar.');
+    caixaAutorizou.addEventListener('change', () => { erroAutorizou.hidden = true; });
+
+    const formulario = h('form.pn-form', { novalidate: true, onsubmit: (ev) => { ev.preventDefault(); publicar(); } });
+    const anotar = pausado(500, () => {
+      if (!formulario.isConnected) return;
+      const nova = capa.nova;
+      guardarRascunho(nome, { foto: nova && { b64: nova.b64, nome: nova.nome }, campos: { titulo: t.titulo.entrada.value, beneficiario: t.beneficiario.entrada.value, resumo: t.resumo.entrada.value,
+        categoria: t.categoria.entrada.value, descricao: t.descricao.entrada.value, historia: t.historia.entrada.value, meta: t.meta.entrada.value,
+        itens: itens.map((i) => [i.nome.entrada.value, i.valor.entrada.value]), arrecadado: t.arrecadado && t.arrecadado.entrada.value, doacoes: t.doacoes && t.doacoes.entrada.value,
+        ...doacao.digitado(), autorizou: caixaAutorizou.checked } });
+    });
+    formulario.addEventListener('input', anotar);
+    formulario.addEventListener('change', anotar);
+
+    // Os dados como vão para o site. Não confere nada: serve também para a prévia.
+    function montar() {
+      const c = {
+        titulo: t.titulo.valor, resumo: t.resumo.valor, categoria: t.categoria.valor,
+        capa: original ? original.capa : '', capa_descricao: t.descricao.valor, beneficiario: t.beneficiario.valor,
+        meta: t.meta.numero, historia: t.historia.valor.split(/\n\s*\n/).map(limpo).filter(Boolean),
+        uso_do_dinheiro: itens.map((i) => ({ item: i.nome.valor, valor: i.valor.numero })).filter((i) => i.item || i.valor), ...doacao.valor(),
+      };
+      return c;
+    }
+
+    function conferir() {
+      const c = montar();
+      const ruins = [
+        !t.titulo.errar(c.titulo ? '' : 'Dê um título para a vaquinha.') && t.titulo,
+        !t.beneficiario.errar(c.beneficiario ? '' : 'Diga quem vai receber a ajuda.') && t.beneficiario,
+        !t.resumo.errar(c.resumo ? '' : 'Escreva uma ou duas frases.') && t.resumo,
+        !t.categoria.errar(c.categoria ? '' : 'Escolha o tipo.') && t.categoria,
+        !capa.errar(capa.tem ? '' : 'Escolha uma foto.') && capa,
+        !t.historia.errar(c.historia.length ? '' : 'Conte a história: é ela que faz as pessoas ajudarem.') && t.historia,
+        !t.meta.errar(c.meta > 0 ? '' : 'Diga quanto precisa juntar.') && t.meta,
+        ...itens.map((i) => {
+          if (!i.nome.valor && !i.valor.numero) return null;
+          if (!i.nome.errar(i.nome.valor ? '' : 'Diga o que é.')) return i.nome;
+          return !i.valor.errar(i.valor.numero ? '' : 'Falta o valor.') && i.valor;
+        }),
+        ...doacao.conferir(),
+      ].filter(Boolean);
+      if (!caixaAutorizou.checked) { erroAutorizou.hidden = false; ruins.push(caixaAutorizou); }
+      if (ruins.length) {
+        levarAoErro(ruins);
+        V.avisar(ruins.length === 1 ? 'Falta uma coisa. Veja o campo em vermelho.' : `Faltam ${ruins.length} coisas. Veja os campos em vermelho.`);
+        return null;
+      }
+      return c;
+    }
+
+    async function publicar() {
+      const c = conferir();
+      if (!c) return;
+      await comBotao(botaoPublicar, async () => {
+        const fotoNova = await capa.pronta();
+        const novoId = id || idDoTitulo(c.titulo, usados);
+        const fotos = [];
+        if (fotoNova) {
+          c.capa = `img/${novoId}/${fotoNova.nome}`;
+          fotos.push({ caminho: c.capa, b64: fotoNova.b64 });
+        }
+        if (!original && t.arrecadado) {
+          c.arrecadado = t.arrecadado.numero;
+          c.doacoes = parseInt(t.doacoes.entrada.value.replace(/\D/g, ''), 10) || 0;
+        }
+        const mudou = original ? CAMPOS_DO_FORMULARIO.filter((k) => comoTexto(k, c[k]) !== comoTexto(k, original[k])) : CAMPOS_DO_FORMULARIO;
+        if (original && !mudou.length) { V.avisar('Nada mudou.'); return; }
+        const semPerfil = base.dados.site.instagram === PERFIL_DE_EXEMPLO || (!base.dados.site.instagram && base.dados.campanhas.every(ehExemplo));
+        const perfil = !original && semPerfil ? campo('Instagram das vaquinhas', { placeholder: '@perfil', autocapitalize: 'off', spellcheck: 'false', dica: 'É onde você mostra as novidades e os comprovantes. Se não tiver, deixe vazio.' }) : null;
+
+        let deixarPassar = false;
+        const aplicar = (dados) => {
+          const hoje = diaIso(new Date());
+          if (original) {
+            const atual = achar(dados, id);
+            if (!deixarPassar && parteDoFormulario(atual) !== parteDoFormulario(original)) throw new Falha('conflito', 'mudou');
+            for (const k of mudou) if (c[k] === null) delete atual[k]; else atual[k] = c[k];
+          } else {
+            const { titulo: tit, resumo, categoria, capa: foto1, capa_descricao, beneficiario, meta, arrecadado, doacoes, historia, uso_do_dinheiro, pix, infinitepay } = c;
+            const outrasIds = new Set(dados.campanhas.filter((x) => !ehExemplo(x)).map((x) => x.id));
+            if (outrasIds.has(novoId)) throw new Falha('conflito', 'Já existe uma vaquinha com este título. Mude um pouco o título e publique de novo.');
+            dados.campanhas = [{ id: novoId, status: 'aberta', titulo: tit, resumo, categoria, capa: foto1, capa_descricao, beneficiario, criada_em: hoje, meta, arrecadado, doacoes,
+              atualizado_em: hoje, historia, uso_do_dinheiro, ...(pix && { pix }), ...(infinitepay && { infinitepay }) }, ...dados.campanhas.filter((x) => !ehExemplo(x))];
+          }
+          if (perfil) {
+            dados.site.instagram = lerInstagram(perfil.valor) || '';
+            if (!dados.site.instagram && /instagram/i.test(dados.site.slogan || '')) dados.site.slogan = 'Escolha uma vaquinha, doe pelo celular e acompanhe até a meta.';
+          }
+        };
+
+        const teste = JSON.parse(base.texto);
+        aplicar(teste);
+        const motivos = vaiPedirConfirmacao(base.dados, teste);
+        const juntos = motivos.length > 1 ? `${motivos.slice(0, -1).join(', ')} e ${motivos[motivos.length - 1]}` : motivos[0];
+        const trocouConta = mudou.includes('pix') || mudou.includes('infinitepay');
+        await janela(original ? 'Publicar as mudanças?' : 'Publicar a vaquinha?', (fechar) => h('form', { novalidate: true, onsubmit: async (ev) => {
+          ev.preventDefault();
+          if (perfil && !perfil.errar(lerInstagram(perfil.valor) === null ? 'Digite só o nome do perfil, como aparece no Instagram.' : '')) { perfil.entrada.focus(); return; }
+          await comBotao(ev.target.querySelector('.botao'), async (andamento) => {
+            let sha;
+            const pedido = { mensagem: `${original ? 'Vaquinha alterada' : 'Nova vaquinha'}: ${c.titulo}`, aplicar, fotos, andamento };
+            try { sha = await enviar(pedido); } catch (erro) {
+              if (erro.tipo !== 'conflito' || erro.message !== 'mudou') throw erro;
+              if (!await perguntar('Esta vaquinha mudou em outro aparelho', 'Alguém publicou outra versão enquanto você escrevia. Se continuar, vale a sua.', { sim: 'Publicar a minha' })) return;
+              deixarPassar = true;
+              sha = await enviar(pedido);
+            }
+            if (fotoNova) fotosDaqui.set(c.capa, fotoNova.url);
+            apagarRascunho(nome);
+            fechar();
+            depoisDeEnviar(sha, { id: novoId, titulo: c.titulo, texto: original ? 'Vaquinha alterada' : 'Vaquinha nova' });
+          });
+        } },
+        h('div.pn-revisao', null, h('img', { src: capa.url, alt: '', width: 1200, height: 675 }), h('div', null, h('strong', null, c.titulo), h('span', null, `Meta de ${reais(c.meta)}`))),
+        original && h('p', null, 'O que muda: ', h('strong', null, mudou.map((k) => NOMES_DOS_CAMPOS[k]).join(', ')), '.'),
+        (!original || trocouConta) && h('div.pn-destino', null, caixaIcone('escudo'), h('div', null, destinos(c).map(([onde, quem]) => h('p', null, 'O dinheiro vai para ', h('strong', null, quem), h('code.pn-chave', null, onde))))),
+        perfil && perfil.el,
+        motivos.length > 0 && h('div.pn-nota', null, icone('info'), h('p', null, `O GitHub vai pedir a sua confirmação, porque ${juntos}. O painel mostra o botão daqui a pouco.`)),
+        h('div.pn-botoes', null, botao('Publicar', { type: 'submit', classe: 'botao-cheio botao-grande' }), botao('Voltar', { onclick: () => fechar() }))));
+      });
+    }
+
+    const verPrevia = async () => {
+      await capa.pronta();
+      janela('Assim vai ficar no site', () => previa({ ...(original || { arrecadado: t.arrecadado.numero, doacoes: parseInt(t.doacoes.entrada.value, 10) || 0 }), ...montar() }, capa.url), { classe: 'pn-previa' });
+    };
+    const botaoPublicar = botao(original ? 'Publicar mudanças' : 'Publicar', { type: 'submit', classe: 'botao-cheio' });
+    const bloco = (figura, nomeDoBloco, ...conteudo) => h('section.bloco.pn-bloco', null, h('h2', null, caixaIcone(figura), nomeDoBloco), conteudo);
+
+    return por(formulario, [
+      voltarPara('inicio', 'Suas vaquinhas'),
+      titulo(original ? 'Editar a vaquinha' : 'Nova vaquinha'),
+      rascunho && h('div.pn-nota', null, icone('lapis'), h('div', null, h('p', null, `Continuando de onde você parou ${quandoFoi(rascunho.quando)}.`),
+        botao('Começar de novo', { classe: 'botao-fantasma botao-pequeno', onclick: async () => {
+          if (await perguntar('Começar de novo?', 'O que você escreveu e ainda não publicou se perde.', { sim: 'Começar de novo', perigo: true })) { apagarRascunho(nome); rotear(); }
+        } }))),
+      bloco('coracao', 'O básico', t.titulo.el, endereco, t.beneficiario.el, t.resumo.el, t.categoria.el),
+      bloco('camera', 'A foto', capa.el, t.descricao.el),
+      bloco('livro', 'A história', t.historia.el,
+        h('div.pn-nota', null, icone('info'), h('p', null, 'Tudo aqui fica público. Não coloque endereço, documento, laudo médico nem o nome completo de crianças.'))),
+      bloco('alvo', 'Quanto precisa', t.meta.el, h('p.pn-rotulo', null, 'Para onde vai o dinheiro'),
+        h('p.dica', null, 'Quem doa confia mais quando vê a lista.'), listaDeItens, soma,
+        h('div.pn-botoes', null, botao('Adicionar um item', { icone: 'mais', classe: 'botao-fantasma botao-pequeno', onclick: () => novoItem('', '', true) })),
+        !id && h('div.pn-par.pn-ja-juntou', null, t.arrecadado.el, t.doacoes.el)),
+      bloco('cartao', 'Como as pessoas vão doar', doacao.el),
+      !id && h('div.pn-autorizou', null, h('label.pn-marcar', null, caixaAutorizou, h('span', null, 'A família (ou o responsável) autorizou publicar a foto e a história.')), erroAutorizou),
+      h('div.pn-rodape-form', null, botao('Ver como fica', { icone: 'olho', onclick: verPrevia }), botaoPublicar),
+    ]);
+  }
+
+  // PIX direto, InfinitePay ou os dois. Começa como a última vaquinha; a primeira de todas começa pelo PIX.
+  function blocoDaDoacao(v, base, original, aoMudar) {
+    const outras = base.dados.campanhas.filter((c) => !ehExemplo(c) && c !== original);
+    const modelo = original || outras.find(aberta) || outras[0];
+    const usa = v.usa || (modelo ? { pix: !!(modelo.pix && modelo.pix.chave), infinitepay: !!(modelo.infinitepay && modelo.infinitepay.tag) } : { pix: true, infinitepay: false });
+    const pix = blocoDoPix(v.pix || {}, base, original, aoMudar);
+    const infinitepay = blocoDaInfinitePay(v.infinitepay || {}, outras, original, aoMudar);
+    const erro = h('p.dica.erro', { hidden: true, role: 'alert' }, 'Escolha pelo menos um jeito de doar.');
+    const forma = (qual, nome, texto, conteudo) => {
+      const corpo = h('div.pn-forma-corpo', { hidden: !usa[qual] }, conteudo);
+      const caixa = h('input', { type: 'checkbox', checked: usa[qual], onchange: () => { usa[qual] = caixa.checked; corpo.hidden = !caixa.checked; erro.hidden = true; aoMudar(); } });
+      return h('div.pn-forma', null, h('label.pn-opcao', null, caixa, h('span', null, h('strong', null, nome), h('small', null, texto))), corpo);
+    };
+    const el = h('div', null, h('p.dica.pn-forma-dica', null, 'Escolha um jeito, ou os dois.'),
+      forma('pix', 'PIX', 'A pessoa copia o código no site e paga no app do banco dela. Com uma chave PIX da sua conta da InfinitePay, o dinheiro cai direto lá.', pix.el),
+      forma('infinitepay', 'Cartão, pela InfinitePay', 'A pessoa escolhe o valor aqui no site e paga com cartão ou PIX na página da InfinitePay.', infinitepay.el), erro);
+    return {
+      el,
+      digitado: () => ({ usa: { ...usa }, pix: pix.digitado(), infinitepay: infinitepay.digitado() }),
+      valor: () => ({ pix: usa.pix ? pix.valor() : null, infinitepay: usa.infinitepay ? infinitepay.valor() : null }),
+      conferir() {
+        erro.hidden = usa.pix || usa.infinitepay;
+        if (!erro.hidden) return [el.querySelector('input')];
+        return [...(usa.pix ? pix.conferir() : []), ...(usa.infinitepay ? infinitepay.conferir() : [])];
+      },
+    };
+  }
+
+  // A conta da InfinitePay. Conta nova pede um teste: o painel cria um pagamento nela, e a pessoa vê de quem é a página.
+  function blocoDaInfinitePay(inicial, outras, original, aoMudar) {
+    const contaDe = (i) => `${i.tag}|${limpo(i.titular)}`;
+    const jaUsadas = [original, ...outras].filter((c) => c && c.infinitepay && c.infinitepay.tag).map((c) => c.infinitepay);
+    const conhecidas = new Set(jaUsadas.map(contaDe));
+    const v = inicial.tag === undefined && inicial.titular === undefined && jaUsadas.length ? jaUsadas[0] : inicial;
+    const tag = campo('InfiniteTag', { valor: v.tag && '$' + v.tag.replace(/^\$/, ''), max: 62, spellcheck: 'false', autocapitalize: 'off', placeholder: '$sua-conta', dica: 'O nome da sua conta no app da InfinitePay. Começa com $.' });
+    const dono = campo('Nome do dono da conta', { valor: v.titular, max: 60, dica: 'Aparece no site, para quem doa saber quem recebe.' });
+    const conferi = h('input', { type: 'checkbox', checked: !!inicial.conferi });
+    const erroConferi = h('p.dica.erro', { hidden: true, role: 'alert' });
+    const nomeTeste = h('strong');
+    const resposta = h('div', { role: 'status' });
+    const marcar = h('label.pn-marcar', { hidden: !inicial.conferi }, conferi, h('span', null, 'Conferi: a página que abriu é da conta de ', nomeTeste, '.'));
+    const testar = botao('Testar a conta', { onclick: testarConta });
+    const teste = h('div.pn-teste', { hidden: true }, h('h3', null, 'Teste antes de publicar'),
+      h('p', null, 'O painel pede à InfinitePay uma página de pagamento de R$ 20,00 nesta conta. Não precisa pagar.'),
+      h('div.pn-botoes', null, testar), resposta, marcar, erroConferi);
+    const exemploDeFrase = h('p.pn-frase', { 'aria-live': 'polite' });
+    const atual = () => contaDe({ tag: conferirTag(tag.entrada.value).tag || '', titular: dono.valor });
+    let testada = inicial.conferi ? atual() : '';
+
+    function atualizar() {
+      exemploDeFrase.hidden = !dono.valor;
+      trocar(exemploDeFrase, 'No site: “O dinheiro vai para a conta de ', h('strong', null, dono.valor), ' na InfinitePay.”');
+      nomeTeste.textContent = dono.valor;
+      teste.hidden = !conferirTag(tag.entrada.value).tag || !dono.valor || conhecidas.has(atual());
+      if (testada && testada !== atual()) {     // mudou a conta ou o nome: precisa testar de novo
+        testada = '';
+        conferi.checked = false;
+        marcar.hidden = true;
+        trocar(resposta);
+      }
+    }
+    async function testarConta() {
+      const conta = atual();
+      erroConferi.hidden = true;
+      await comBotao(testar, async (andamento) => {
+        andamento('Perguntando à InfinitePay…');
+        let r = null;
+        try {
+          r = await V.pedirInfinitePay('/links', { handle: conferirTag(tag.entrada.value).tag, items: [{ quantity: 1, price: 2000, description: 'Teste do site de vaquinhas' }] });
+        } catch { /* sem resposta: o recado está logo abaixo */ }
+        if (conta !== atual()) return;
+        const pagina = V.daInfinitePay(r && r.url);
+        testada = pagina ? conta : '';
+        marcar.hidden = !pagina;
+        if (pagina) {
+          trocar(resposta, h('p', null, 'A InfinitePay aceitou esta conta. Agora abra a página e veja se ela é mesmo a sua.'),
+            h('div.pn-botoes', null, linkFora('Abrir a página', pagina)));
+        } else if (r && r.error === 'external_checkout_not_enabled') {
+          trocar(resposta, h('p.dica.erro', null, 'A InfinitePay não aceitou esta conta. Veja se a InfiniteTag está igual à do app e se “Habilitar checkout integrado” está ligado.'),
+            h('div.pn-botoes', null, linkFora('Abrir as configurações', 'https://app.infinitepay.io/external-checkout#configuracoes')));
+        } else {
+          trocar(resposta, h('p.dica.erro', null, 'A InfinitePay não respondeu como devia. Veja se a internet está funcionando e tente de novo.'));
+        }
+      });
+    }
+    function arrumar() {
+      if (!tag.valor) return;
+      const r = conferirTag(tag.entrada.value);
+      if (r.erro) { tag.errar(r.erro); return; }
+      tag.valor = '$' + r.tag;
+    }
+    tag.entrada.addEventListener('blur', arrumar);
+    for (const c of [tag, dono]) c.entrada.addEventListener('input', atualizar);
+    conferi.addEventListener('change', () => { erroConferi.hidden = true; aoMudar(); });
+    atualizar();
+
+    return {
+      el: h('div', null,
+        h('div.pn-nota', null, icone('alerta'), h('p', null, frase('O contrato da InfinitePay diz que a página de pagamento dela é para vender produtos e serviços. **Antes de usar para doações, pergunte ao suporte e guarde a resposta por escrito.** Sem essa autorização, o dinheiro pode ficar preso.'))),
+        h('details.pn-como', { open: !v.tag }, h('summary', null, 'Como preparar a conta'), h('ol.pn-lista', null,
+          h('li', null, frase('No app ou no site da InfinitePay, abra **Configurações do Checkout**.')),
+          h('li', null, frase('Ligue **Habilitar checkout integrado**.')),
+          h('li', null, frase('Copie a sua **InfiniteTag** e cole aqui embaixo.'))),
+          h('p.dica', null, 'Os nomes podem mudar um pouco de uma versão do app para outra.')),
+        tag.el, dono.el, teste, exemploDeFrase),
+      digitado: () => ({ tag: tag.entrada.value, titular: dono.entrada.value, conferi: conferi.checked }),
+      valor: () => ({ tag: conferirTag(tag.entrada.value).tag || '', titular: dono.valor }),
+      conferir() {
+        const ruins = [
+          !tag.errar(conferirTag(tag.entrada.value).erro) && tag,
+          !dono.errar(/[A-Za-z]/.test(semAcento(dono.valor)) ? '' : 'Digite o nome de quem é a conta.') && dono,
+        ].filter(Boolean);
+        if (!ruins.length && !teste.hidden && !(testada && conferi.checked)) {
+          erroConferi.textContent = testada ? 'Abra a página de teste, confira e marque aqui.' : 'Toque em “Testar a conta” antes de publicar.';
+          erroConferi.hidden = false;
+          ruins.push(testada ? conferi : testar);
+        }
+        return ruins;
+      },
+    };
+  }
+
+  // Escolher uma chave que já está em uso ou cadastrar outra. Chave nova pede o teste no app do banco.
+  function blocoDoPix(inicial, base, original, aoMudar) {
+    const chaveDe = (p) => JSON.stringify([p.chave, limpo(p.titular)]);
+    const conhecidas = new Map();
+    for (const c of [original, ...base.dados.campanhas.filter((x) => aberta(x)), ...base.dados.campanhas]) {
+      if (c && !ehExemplo(c) && c.pix && c.pix.chave && !conhecidas.has(chaveDe(c.pix))) conhecidas.set(chaveDe(c.pix), c.pix);
+    }
+    const lista = [...conhecidas.values()];
+    let usar = inicial.chave && conhecidas.has(chaveDe(inicial)) ? conhecidas.get(chaveDe(inicial)) : lista.length && !inicial.chave && !inicial.titular ? lista[0] : null;
+    const outra = usar ? {} : inicial;
+    const t = {
+      chave: campo('Chave PIX', { valor: outra.chave, max: 90, spellcheck: 'false', autocapitalize: 'off', dica: 'CPF, CNPJ, e-mail, telefone com +55 ou chave aleatória.' }),
+      titular: campo('Nome do dono da conta', { valor: outra.titular, max: 60, dica: 'Igual ao que aparece no app do banco.' }),
+      cidade: campo('Cidade do dono da conta', { valor: outra.cidade, max: 40 }),
+    };
+    const relacao = campo('Quem é essa pessoa', { valor: inicial.relacao, max: 90, opcional: true, placeholder: 'é a dona da casa' });
+    const exemploDeFrase = h('p.pn-frase', { 'aria-live': 'polite' });
+    const conferi = h('input', { type: 'checkbox', checked: !!inicial.conferi });
+    const erroConferi = h('p.dica.erro', { hidden: true, role: 'alert' }, 'Faça o teste no app do banco e marque aqui.');
+    const nomeTeste = h('strong');
+    const qr = h('div.qr', { role: 'img', 'aria-label': 'QR code para testar a chave PIX' });
+    let codigo = '';
+    const teste = h('div.pn-teste', { hidden: true }, h('h3', null, 'Teste antes de publicar'),
+      h('p', null, 'Abra o app do seu banco, pague com PIX copia e cola e veja o nome que aparece. Não precisa terminar o pagamento.'),
+      h('div.pn-botoes', null, h('button.botao.botao-fantasma', { type: 'button', onclick: (ev) => V.copiar(codigo, ev.currentTarget, 'Código copiado! Cole no app do banco.') }, icone('copiar'), h('span', null, 'Copiar o código'))),
+      h('details', null, h('summary', null, 'Testar com outro celular (QR code)'), qr),
+      h('label.pn-marcar', null, conferi, h('span', null, 'Conferi: no app do banco aparece ', nomeTeste, '.')), erroConferi);
+    const campos = h('div', null, t.chave.el, h('div.pn-par', null, t.titular.el, t.cidade.el), teste);
+    let testado = inicial.conferi ? `${inicial.chave}|${limpo(inicial.titular)}` : '';
+
+    function atualizar() {
+      campos.hidden = !!usar;
+      const r = conferirChave(t.chave.entrada.value);
+      const titular = usar ? usar.titular : t.titular.valor;
+      const complemento = relacao.valor.replace(/\.$/, '').replace(/^que /i, '');
+      exemploDeFrase.hidden = !titular;
+      trocar(exemploDeFrase, 'No site: “O dinheiro vai para ', h('strong', null, titular), complemento ? `, que ${complemento}` : '', '.”');
+      const pronta = !usar && !r.erro && t.titular.valor && t.cidade.valor;
+      teste.hidden = !pronta;
+      if (!pronta) return;
+      const agora = `${r.chave}|${t.titular.valor}`;
+      if (testado && testado !== agora) conferi.checked = false;   // mudou a chave ou o nome: precisa testar de novo
+      testado = agora;
+      codigo = V.codigoPix({ chave: r.chave, titular: t.titular.valor, cidade: t.cidade.valor });
+      nomeTeste.textContent = t.titular.valor;
+      V.desenharQr(qr, codigo);
+    }
+    function dizerTipo() {
+      if (!t.chave.valor) return;
+      const r = conferirChave(t.chave.entrada.value);
+      if (r.erro) { t.chave.errar(r.erro); return; }
+      t.chave.valor = r.chave;
+      t.chave.dizer([`Chave do tipo ${r.tipo}.`, ...r.avisos].join(' '));
+      atualizar();
+    }
+    t.chave.entrada.addEventListener('blur', dizerTipo);
+    for (const c of [t.chave, t.titular, t.cidade, relacao]) c.entrada.addEventListener('input', atualizar);
+    conferi.addEventListener('change', () => { erroConferi.hidden = true; });
+
+    const opcao = (p, texto) => h('label.pn-opcao', null, h('input', { type: 'radio', name: 'pn-pix', checked: usar === p, onchange: () => {
+      usar = p;
+      if (p) relacao.valor = p.relacao || '';
+      atualizar();
+      aoMudar();
+      if (!p) t.chave.entrada.focus();
+    } }), texto);
+    if (usar && inicial.relacao === undefined) relacao.valor = usar.relacao || '';
+    atualizar();
+    if (!usar && inicial.chave) requestAnimationFrame(dizerTipo);
+
+    return {
+      el: h('div', null,
+        lista.length > 0 && h('div.pn-opcoes', { role: 'radiogroup', 'aria-label': 'Chave PIX' },
+          lista.map((p) => opcao(p, h('span', null, h('strong', null, p.titular), h('code', null, p.chave)))),
+          opcao(null, h('span', null, h('strong', null, 'Outra chave PIX'), h('small', null, 'Vai pedir um teste no app do banco')))),
+        campos, relacao.el, exemploDeFrase),
+      digitado: () => ({ ...(usar || { chave: t.chave.entrada.value, titular: t.titular.entrada.value, cidade: t.cidade.entrada.value }), relacao: relacao.entrada.value, conferi: conferi.checked }),
+      valor() {
+        const base1 = usar ? { chave: usar.chave, titular: usar.titular, cidade: usar.cidade }
+          : { chave: conferirChave(t.chave.entrada.value).chave || '', titular: t.titular.valor, cidade: t.cidade.valor };
+        return { ...base1, relacao: relacao.valor.replace(/^que /i, '') };
+      },
+      conferir() {
+        if (usar) return [];
+        const r = conferirChave(t.chave.entrada.value);
+        const ruins = [
+          !t.chave.errar(r.erro || (/@example\.com$/.test(r.chave) ? 'Esta é a chave de exemplo. Coloque a verdadeira.' : '')) && t.chave,
+          !t.titular.errar(/[A-Za-z]/.test(semAcento(t.titular.valor)) ? '' : 'Digite o nome que aparece no app do banco.') && t.titular,
+          !t.cidade.errar(t.cidade.valor ? '' : 'Digite a cidade.') && t.cidade,
+        ].filter(Boolean);
+        if (!ruins.length && !conferi.checked) { erroConferi.hidden = false; ruins.push(conferi); }
+        return ruins;
+      },
+    };
+  }
+
+  // Desenho aproximado da página, com o mesmo CSS do site.
+  function previa(c, urlDaFoto) {
+    const p = porcento(c), falta = c.meta - (Number(c.arrecadado) || 0);
+    const total = (c.uso_do_dinheiro || []).reduce((s, i) => s + i.valor, 0) || 1;
+    return h('div.campanha', null,
+      h('div.cabeca', null, h('div.cabeca-selos', null, h('span.categoria', null, c.categoria || 'Tipo')), h('p.pn-previa-titulo', null, c.titulo || 'Título da vaquinha'),
+        h('p.resumo', null, c.resumo || 'Resumo'), h('figure.capa-moldura', null, urlDaFoto && h('img', { src: urlDaFoto, alt: c.capa_descricao || '', width: 1200, height: 675 })),
+        c.beneficiario && h('div.faixa-dados', null, h('div.faixa-dado', null, h('span.icone-redondo', null, icone('coracao')), h('div', null, h('span', null, 'Para ajudar'), h('strong', null, c.beneficiario))))),
+      h('aside.lateral', null, h('div.painel', null,
+        h('p.painel-valor', null, h('strong', null, reais(Number(c.arrecadado) || 0)), h('span', null, 'arrecadados')), h('p.painel-meta', null, `de ${reais(c.meta || 0)}`), barra(p, true),
+        h('p.painel-linha', null, h('span', null, h('strong', null, textoPorcento(p)), ' da meta'), c.doacoes > 0 && h('span', null, plural(c.doacoes, 'doação', 'doações'))),
+        falta > 0 && h('p.painel-falta', null, icone('alvo'), h('span', null, 'Faltam ', h('strong', null, reais(falta)), ' para a meta')),
+        h('span.botao.botao-cheio.botao-grande.botao-largo', { 'aria-hidden': 'true' }, icone('coracao'), c.infinitepay ? 'Doar agora' : 'Doar com PIX'))),
+      h('div.corpo', null,
+        h('section.bloco.historia', null, h('h2', null, caixaIcone('livro'), 'A história'), (c.historia || []).map((x) => h('p', null, x))),
+        c.uso_do_dinheiro && c.uso_do_dinheiro.length > 0 && h('section.bloco', null, h('h2', null, caixaIcone('alvo'), 'O que a meta vai pagar'),
+          h('ul.gastos', null, c.uso_do_dinheiro.map((i) => h('li', null, h('div.gasto-linha', null, h('span', null, i.item), h('strong', null, reais(i.valor))), h('div.gasto-barra', null, h(`span.w-${Math.min(100, Math.max(1, Math.round(i.valor / total * 100)))}`))))))));
+  }
+
+
+  // ================================================================ dados do site
+
+  async function verSite() {
+    const base = await carregar();
+    const s = base.dados.site;
+    const t = {
+      nome: campo('Nome do site', { valor: s.nome, max: 40 }),
+      chamada: campo('Frase grande do começo', { valor: s.chamada, max: 70, linhas: 2, dica: 'O que estiver entre *asteriscos* fica em destaque.' }),
+      slogan: campo('Frase de baixo', { valor: s.slogan, max: 160, linhas: 2 }),
+      instagram: campo('Instagram', { valor: s.instagram === PERFIL_DE_EXEMPLO ? '' : s.instagram && '@' + s.instagram.replace(/^@/, ''), opcional: true, autocapitalize: 'off', spellcheck: 'false', placeholder: '@perfil', dica: 'Onde ficam as novidades e os comprovantes.' }),
+      whatsapp: campo('WhatsApp', { valor: String(s.whatsapp || '').replace(/^55(\d\d)(\d{4,5})(\d{4})$/, '($1) $2-$3'), opcional: true, inputmode: 'tel', placeholder: '(11) 91234-5678', dica: 'Fica público no site.' }),
+      facebook: campo('Página do Facebook', { valor: s.facebook, opcional: true, inputmode: 'url', placeholder: 'facebook.com/suapagina' }),
+      email: campo('E-mail', { valor: s.email, opcional: true, type: 'email', dica: 'Aparece só na página Privacidade.' }),
+      minimo: campo('Doação mínima', { valor: numero(Number(s.doacao_minima) || 20), dinheiro: true }),
+      valores: campo('Botões de valor', { valor: (s.valores_sugeridos || []).map((x) => numero(x, x % 1 ? 2 : 0)).join('; '), dica: 'Separe com ponto e vírgula. Ex.: 20; 50; 100' }),
+    };
+    async function salvar(ev) {
+      ev.preventDefault();
+      const lidos = { instagram: lerInstagram(t.instagram.valor), whatsapp: lerWhatsapp(t.whatsapp.valor), facebook: lerFacebook(t.facebook.valor), email: lerEmail(t.email.valor) };
+      const valores = [...new Set(t.valores.valor.split(/;|,\s|\s+/).map(V.lerValor).filter((x) => x > 0))].sort((a, b) => a - b);
+      const ruins = [
+        !t.nome.errar(t.nome.valor ? '' : 'O site precisa de um nome.') && t.nome,
+        !t.chamada.errar(t.chamada.valor ? '' : 'Escreva a frase do começo do site.') && t.chamada,
+        !t.slogan.errar(t.slogan.valor ? '' : 'Escreva uma frase curta.') && t.slogan,
+        !t.instagram.errar(lidos.instagram === null ? 'Digite só o nome do perfil, como aparece no Instagram.' : '') && t.instagram,
+        !t.whatsapp.errar(lidos.whatsapp === null ? 'Digite o DDD e o número.' : '') && t.whatsapp,
+        !t.facebook.errar(lidos.facebook === null ? 'Cole o link da sua página do Facebook.' : '') && t.facebook,
+        !t.email.errar(lidos.email === null ? 'Este e-mail não parece certo.' : '') && t.email,
+        !t.minimo.errar(t.minimo.numero >= 1 ? '' : 'O mínimo é de R$ 1,00 para cima.') && t.minimo,
+        !t.valores.errar(valores.some((x) => x >= t.minimo.numero) ? '' : 'Coloque pelo menos um valor igual ou maior que a doação mínima.') && t.valores,
+      ].filter(Boolean);
+      if (ruins.length) { levarAoErro(ruins); return; }
+      const novos = { nome: t.nome.valor, chamada: t.chamada.valor, slogan: t.slogan.valor, ...lidos, doacao_minima: t.minimo.numero, valores_sugeridos: valores };
+      // Sem vaquinha de verdade no ar, o perfil de exemplo pode ficar: o site mostra o lugar dele.
+      if (!novos.instagram && s.instagram === PERFIL_DE_EXEMPLO && base.dados.campanhas.every(ehExemplo)) delete novos.instagram;
+      await comBotao(ev.target.querySelector('button[type=submit]'), async (andamento) => {
+        const sha = await enviar({ mensagem: 'Dados do site alterados', andamento, aplicar: (dados) => {
+          for (const k in novos) if (JSON.stringify(dados.site[k] || '') !== JSON.stringify(novos[k] || '')) dados.site[k] = novos[k];
+        } });
+        depoisDeEnviar(sha, { texto: 'Dados do site' });
+      });
+    }
+    return h('form.pn-form', { novalidate: true, onsubmit: salvar }, voltarPara('inicio', 'Suas vaquinhas'), titulo('Dados do site'),
+      h('section.bloco.pn-bloco', null, h('h2', null, caixaIcone('ajustes'), 'Nome e frases'), t.nome.el, t.chamada.el, t.slogan.el),
+      h('section.bloco.pn-bloco', null, h('h2', null, caixaIcone('pessoas'), 'Contatos'), t.instagram.el, t.whatsapp.el, t.facebook.el, t.email.el),
+      h('section.bloco.pn-bloco', null, h('h2', null, caixaIcone('coracao'), 'Doações'), t.minimo.el, t.valores.el),
+      h('div.pn-nota', null, icone('escudo'), h('p', null, 'Mudanças aqui sempre pedem a sua confirmação no GitHub, para ninguém trocar os seus contatos.')),
+      h('div.pn-rodape-form', null, botao('Publicar mudanças', { type: 'submit', classe: 'botao-cheio' })));
+  }
+
+
+  // ================================================================ histórico
+
+  // Volta os dados e as fotos para como eram numa versão. As fotos antigas continuam guardadas no GitHub.
+  async function restaurar(sha, texto, andamento = () => {}) {
+    andamento('Buscando…');
+    const antiga = await lerVersao(sha);
+    const fotos = [...fotosUsadas(antiga.dados)].filter((f) => FOTO_DE_VAQUINHA.test(f) && antiga.arquivos.has(f)).map((f) => ({ caminho: f, sha: antiga.arquivos.get(f) }));
+    const novo = await enviar({ mensagem: `${texto} (versão de ${dataHora(antiga.quando)})`, andamento, fotos,
+      aplicar: (dados) => { for (const k of Object.keys(dados)) delete dados[k]; Object.assign(dados, antiga.dados); } });
+    depoisDeEnviar(novo, { texto });
+  }
+
+  async function verHistorico() {
+    const [lista, noAr] = await Promise.all([pedir('GET', noRepo(`/commits?sha=${RAMO}&path=${DADOS}&per_page=40`)), versaoNoAr().catch(() => '')]);
+    const linha = (c, i) => h('li.pn-hist', null, h('div', null, h('strong', null, c.commit.message.split('\n')[0]),
+      h('small', null, `${quandoFoi(c.commit.committer.date)} · ${c.commit.author.name}`)),
+      c.sha === noAr && h('span.selo.pn-selo-ar', null, 'No ar'),
+      i > 0 && botao('Voltar para esta', { classe: 'botao-fantasma botao-pequeno', onclick: async (ev) => {
+        const b = ev.currentTarget;
+        if (await perguntar('Voltar para esta versão?', [`O site inteiro volta a ser como era ${quandoFoi(c.commit.committer.date)}: vaquinhas, fotos, valores e contatos.`,
+          'O que mudou depois sai do site, mas continua neste histórico.'], { sim: 'Voltar para esta' })) await comBotao(b, (andamento) => restaurar(c.sha, 'Versão antiga de volta', andamento));
+      } }));
+    return h('div.pn-form', null, voltarPara('inicio', 'Suas vaquinhas'), titulo('Histórico'), h('p.resumo', null, 'Cada mudança publicada pelo painel. Errou alguma coisa? Volte para uma versão de antes.'),
+      h('ol.pn-historico', null, lista.map(linha)));
+  }
+
+
+  // ================================================================ ajuda
+
+  function verAjuda() {
+    const pergunta = (nome, ...resposta) => h('details.bloco.pn-pergunta', null, h('summary', null, nome), h('div', null, resposta.map((r) => (typeof r === 'string' ? h('p', null, frase(r)) : r))));
+    return h('div.pn-form', null, voltarPara('inicio', 'Suas vaquinhas'), titulo('Ajuda'), h('div.pn-perguntas', null,
+      pergunta('Por que às vezes preciso confirmar no GitHub?',
+        'Vaquinha nova, foto, chave PIX, conta da InfinitePay, contatos e dados do site só vão ao ar depois que você confirma na sua conta do GitHub. Assim, mesmo que alguém descubra a senha do painel, não consegue mandar as doações para outra conta.',
+        'Atualizar valor, corrigir texto, encerrar e apagar não pedem confirmação.',
+        'Leia a lista antes de confirmar. Se tiver alguma coisa que você não fez, **não confirme**: volte ao painel e toque em **Não fui eu, ou desisti**.'),
+      pergunta('Como recebo pela InfinitePay?',
+        'São dois jeitos, e o dinheiro cai na mesma conta. O site não guarda nem recebe nada.',
+        '**PIX:** cadastre na vaquinha uma chave PIX da sua conta da InfinitePay. A pessoa escolhe o valor, copia o código e paga no app do banco dela. É uma transferência comum.',
+        '**Cartão:** coloque a sua InfiniteTag na vaquinha. A pessoa escolhe o valor no site e paga na página da InfinitePay. O cartão tem taxa: veja a tabela no app.',
+        'O contrato da InfinitePay diz que a página de pagamento é para vender produtos e serviços. **Antes de ligar o cartão, pergunte ao suporte se pode receber doações e guarde a resposta por escrito.** Sem essa autorização, o dinheiro pode ficar preso.',
+        'O site não fica sabendo quanto entrou. Olhe o extrato e digite o total em **Atualizar valor**. Nas vendas da InfinitePay, o número do pedido começa com o nome da vaquinha.'),
+      pergunta('Publiquei e o site ainda mostra o antigo',
+        'Depois que o quadro disser que está no ar, o seu navegador ainda pode mostrar a página antiga por uns 10 minutos. Abra pelo botão **Ver no site**, que busca a nova.'),
+      pergunta('Errei. Como volto atrás?', 'Abra o **Histórico** e escolha uma versão de antes. Serve também para trazer de volta uma vaquinha apagada.'),
+      pergunta('Perdi o celular ou desconfio de alguém',
+        'Faça nesta ordem, em outro aparelho:',
+        h('ol.pn-lista', null, h('li', null, 'Entre no GitHub e apague a chave do painel. ', h('a', { href: CHAVES_CRIADAS, target: '_blank', rel: 'noopener' }, 'Abrir a lista de chaves')),
+          h('li', null, 'Troque a senha do GitHub e confira se a verificação em duas etapas está ligada.'),
+          h('li', null, 'Abra o painel no aparelho novo, faça o primeiro acesso e olhe o Histórico: se tiver mudança que não é sua, volte para a versão de antes.'))),
+      pergunta('Quero usar em outro celular ou computador', 'Abra este mesmo endereço no outro aparelho e faça o primeiro acesso nele, com outra chave. Cada aparelho tem a sua chave e a sua senha.'),
+      pergunta('Cuidado com golpes',
+        'O banco, a InfinitePay, o GitHub e quem fez o site **nunca** pedem a sua chave, a senha do painel ou o código de duas etapas. Quem pedir está tentando roubar o site.',
+        'Se alguém mandar mensagem pedindo para trocar a chave PIX ou a conta de uma vaquinha, ligue para a pessoa antes. O WhatsApp dela pode ter sido clonado.'),
+      pergunta('O que não devo publicar', 'Endereço, documento, laudo médico e nome completo de crianças. O site é público, e o GitHub guarda as versões antigas: mesmo depois de apagado, dá para achar.')),
+      h('div.pn-botoes', null, botao('Tirar o painel deste aparelho', { icone: 'lixeira', onclick: async () => {
+        if (await perguntar('Tirar o painel deste aparelho?', ['A chave, a senha e os rascunhos guardados aqui são apagados. O site não muda.', 'Depois, apague também a chave no GitHub, se não for mais usar.'], { sim: 'Tirar deste aparelho', perigo: true })) {
+          guardar(RASCUNHOS, null);
+          esquecerAparelho();
+          location.hash = '';
+          rotear();
+        }
+      } })));
+  }
+
+
+  // ================================================================ caminho entre as telas
+
+  const TELAS = { inicio: verInicio, nova: () => verFormulario(null), editar: verFormulario, site: verSite, historico: verHistorico, ajuda: verAjuda };
+
+  async function rotear() {
+    const vez = ++vezDaTela;
+    document.querySelectorAll('dialog[open]').forEach((d) => d.close());
+    if (V.bloqueado) { mostrar(verCopia()); return; }
+    if (!REPO) { mostrar(verDesligado()); return; }
+    if (!window.crypto || !crypto.subtle) { mostrar(h('section.pn-porta', null, titulo('Abra pelo endereço com https'), h('p', null, 'O navegador só deixa guardar a chave com segurança em endereços que começam com https.'))); return; }
+    if (!estado.chave) { mostrar(guardado(COFRE) ? verEntrada() : verPrimeiroAcesso()); return; }
+    const [nome, parte] = location.hash.slice(1).split('/');
+    const demorou = setTimeout(() => { if (vez === vezDaTela) mostrar(carregando()); }, 150);
+    try {
+      const conteudo = await (TELAS[nome] || verInicio)(parte);
+      clearTimeout(demorou);
+      if (vez === vezDaTela && estado.chave) mostrar(conteudo);
+    } catch (erro) {
+      clearTimeout(demorou);
+      if (vez !== vezDaTela) return;
+      if (erro.tipo === 'chave') { mostrarFalha(erro); return; }
+      if (!erro.tipo) console.error(erro);
+      mostrar(h('section.pn-porta', null, caixaIcone('alerta', 'pn-caixa-alerta'), titulo('Não consegui abrir'), h('p', null, erro.message),
+        h('div.pn-botoes', null, botao('Tentar de novo', { classe: 'botao-cheio', onclick: rotear }), nome && nome !== 'inicio' && h('a.botao.botao-fantasma', { href: '#inicio' }, h('span', null, 'Ir para o começo')))));
+    }
+  }
+
+  window.addEventListener('hashchange', () => { if (location.hash !== '#conteudo') rotear(); });
+
+  // Tranca sozinho depois de um tempo sem ninguém mexer.
+  const mexeu = () => { estado.toque = Date.now(); };
+  for (const ev of ['pointerdown', 'keydown', 'input']) document.addEventListener(ev, mexeu, { passive: true });
+  const conferirTempo = () => {
+    if (estado.chave && Date.now() - estado.toque > MINUTOS_ABERTO * 60000) trancar('O painel trancou sozinho, por segurança.');
+  };
+  setInterval(conferirTempo, 20000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) conferirTempo(); });
+
+  // Só as regras, para os testes. Nada aqui dá acesso à chave.
+  window.Painel = { conferirChave, conferirTag, idDoTitulo, lerInstagram, lerWhatsapp, lerFacebook, lerEmail, trechosSensiveis, vaiPedirConfirmacao, senhaFraca, fotoDeVaquinha: (x) => FOTO_DE_VAQUINHA.test(x) };
+
+  rotear();
+})();

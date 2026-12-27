@@ -1,0 +1,188 @@
+/* =====================================================================
+   Peças dos anúncios: feed 4:5, quadrado 1:1, stories 9:16 e link 1,91:1.
+   O gerar.py abre anuncios/<id>/molde.html?f=<formato> no tamanho exato
+   do formato e tira a foto. Mudou algo aqui? Rode o gerador de novo:
+   ele percebe a mudança e refaz as imagens.
+   ===================================================================== */
+
+:root {
+  --verde-900: #0b3d2c;
+  --verde-800: #0e4a35;
+  --verde-600: #167050;
+  --verde-400: #36b37e;
+  --verde-100: #dff0e7;
+  --ambar: #f2b136;
+  --ambar-claro: #f6c45e;
+  --ambar-escuro: #2b1d00;
+  --branco: #fff;
+  --titulo: "Fraunces", Georgia, "Times New Roman", serif;
+  --texto: "Inter", system-ui, "Segoe UI", Roboto, Arial, sans-serif;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+body {
+  background: var(--verde-900); color: var(--branco);
+  font-family: var(--texto);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: geometricPrecision;
+}
+p, h1 { margin: 0; }
+.icone { flex: none; width: 1em; height: 1em; }
+.icone.cheio { fill: currentColor; }
+
+.peca {
+  position: relative; width: 100vw; height: 100vh; overflow: hidden;
+  display: flex; flex-direction: column;
+  background:
+    radial-gradient(900px 520px at 105% 105%, rgb(54 179 126 / .3), transparent 70%),
+    radial-gradient(700px 460px at -10% 70%, rgb(242 177 54 / .1), transparent 70%),
+    var(--verde-900);
+}
+
+/* ---------------------------------------------------------------- foto */
+
+.foto { position: relative; flex: none; overflow: hidden; background: var(--verde-100); }
+.foto > img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.foto::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(to bottom, transparent 72%, rgb(11 61 44 / .28));
+}
+
+.chip {
+  position: absolute; z-index: 2; top: 40px; left: 40px;
+  display: inline-flex; align-items: center; gap: .45em;
+  padding: .55em 1em; border-radius: 999px;
+  background: rgb(255 255 255 / .96); color: var(--verde-800);
+  font: 800 26px/1 var(--texto); letter-spacing: .1em; text-transform: uppercase;
+  box-shadow: 0 10px 26px -10px rgb(0 0 0 / .5);
+}
+.chip .icone { stroke-width: 3; }
+.chip-ok { background: var(--verde-100); }
+
+/* ---------------------------------------------------------------- texto */
+
+.painel { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+h1 {
+  font-family: var(--titulo); font-weight: 700;
+  line-height: 1.06; letter-spacing: -.015em;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+  padding-bottom: .1em; margin-bottom: -.1em;   /* sem isto, o corte come a cedilha e a perna do g na última linha */
+}
+h1 em { font-style: normal; color: var(--ambar); }
+
+.pedido {
+  align-self: flex-start;
+  display: inline-flex; align-items: center; gap: .5em;
+  padding: .56em 1.05em; border-radius: 999px;
+  background: var(--ambar); color: var(--ambar-escuro);
+  font-weight: 750; line-height: 1.12;
+  box-shadow: 0 16px 32px -16px rgb(0 0 0 / .55);
+}
+.peca-ok .pedido { background: var(--verde-100); color: var(--verde-800); }
+
+.base {
+  display: flex; align-items: center; justify-content: space-between; gap: 24px;
+  margin-top: auto; border-top: 2px solid rgb(255 255 255 / .14);
+}
+.marca { display: flex; align-items: center; gap: .45em; font: 700 1em/1 var(--titulo); color: var(--branco); }
+.marca img { width: 1.5em; height: 1.5em; border-radius: .34em; }
+.meta { color: rgb(255 255 255 / .78); font-weight: 600; white-space: nowrap; }
+.meta strong { color: var(--branco); font-weight: 800; }
+
+/* ---------------------------------------------------------------- campanha de exemplo */
+
+.exemplo-faixa {
+  position: absolute; z-index: 6; top: 0; left: 0; right: 0;
+  padding: 18px 24px;
+  background: repeating-linear-gradient(-45deg, var(--ambar) 0 28px, var(--ambar-claro) 28px 56px);
+  color: var(--ambar-escuro); font: 800 28px/1.2 var(--texto);
+  letter-spacing: .08em; text-align: center; text-transform: uppercase;
+  box-shadow: 0 6px 18px -8px rgb(0 0 0 / .5);
+}
+.exemplo-marca {
+  position: absolute; z-index: 5; left: 50%; top: 40%;
+  transform: translate(-50%, -50%) rotate(-16deg);
+  font: 800 230px/1 var(--texto); letter-spacing: .06em; white-space: nowrap;
+  color: rgb(255 255 255 / .24); -webkit-text-stroke: 4px rgb(11 61 44 / .3);
+  pointer-events: none;
+}
+
+/* ---------------------------------------------------------------- feed 4:5 (1080 x 1350) */
+
+[data-f="feed"] .foto { height: 820px; }
+[data-f="feed"] .painel { padding: 54px 64px 46px; }
+[data-f="feed"] h1 { font-size: 70px; }
+[data-f="feed"] .pedido { margin-top: 30px; font-size: 34px; }
+[data-f="feed"] .base { padding-top: 28px; font-size: 32px; }
+[data-f="feed"] .meta { font-size: 28px; }
+[data-f="feed"] .peca-exemplo .chip { top: 100px; }
+
+/* ---------------------------------------------------------------- quadrado 1:1 (1080 x 1080) */
+
+[data-f="quadrado"] .foto { height: 590px; }
+[data-f="quadrado"] .painel { padding: 44px 60px 40px; }
+[data-f="quadrado"] h1 { font-size: 62px; }
+[data-f="quadrado"] .pedido { margin-top: 24px; font-size: 30px; }
+[data-f="quadrado"] .base { padding-top: 22px; font-size: 30px; }
+[data-f="quadrado"] .meta { font-size: 26px; }
+[data-f="quadrado"] .peca-exemplo .chip { top: 100px; }
+
+/* ---------------------------------------------------------------- stories e reels 9:16 (1080 x 1920)
+   O Instagram cobre ~250 px em cima (nome da conta) e ~420 px embaixo (legenda e botão):
+   o que importa fica no meio. */
+
+[data-f="stories"] .peca { align-items: center; padding: 250px 60px 0; }
+[data-f="stories"] .peca::after {
+  content: ""; position: absolute; left: 50%; bottom: -420px; z-index: 0;
+  width: 1300px; height: 900px; transform: translateX(-50%); border-radius: 50%;
+  background: radial-gradient(closest-side, rgb(54 179 126 / .3), rgb(54 179 126 / .08) 60%, transparent);
+  pointer-events: none;
+}
+[data-f="stories"] .painel,
+[data-f="stories"] .base { display: contents; }
+[data-f="stories"] .marca { order: -1; margin-bottom: 44px; font-size: 44px; }
+[data-f="stories"] .foto {
+  order: 0; width: 960px; height: 600px; border-radius: 44px;
+  box-shadow: 0 40px 80px -30px rgb(0 0 0 / .65);
+}
+[data-f="stories"] .chip { top: 32px; left: 32px; }
+[data-f="stories"] h1 { order: 1; margin-top: 56px; font-size: 76px; text-align: center; }
+[data-f="stories"] .pedido { order: 2; align-self: center; margin-top: 40px; font-size: 38px; }
+[data-f="stories"] .meta { order: 3; margin-top: 26px; font-size: 30px; }
+
+/* ---------------------------------------------------------------- link 1,91:1 (1200 x 630)
+   Prévia do link no Facebook e no WhatsApp, e coluna da direita. */
+
+[data-f="link"] .foto { position: absolute; inset: 0; }
+[data-f="link"] .foto::after {
+  background: linear-gradient(90deg, rgb(11 61 44 / .97) 0%, rgb(11 61 44 / .9) 36%,
+    rgb(11 61 44 / .4) 62%, rgb(11 61 44 / 0) 82%);
+}
+[data-f="link"] .chip { top: 32px; right: 32px; left: auto; font-size: 20px; }
+[data-f="link"] .painel { width: 680px; padding: 44px 0 46px 56px; justify-content: space-between; }
+[data-f="link"] .base { order: -1; margin-top: 0; padding: 0; border: 0; font-size: 30px; }
+[data-f="link"] .meta { display: none; }
+[data-f="link"] h1 { font-size: 56px; }
+[data-f="link"] .pedido { font-size: 26px; }
+[data-f="link"] .peca-exemplo .painel { padding-top: 104px; }
+[data-f="link"] .peca-exemplo .chip { top: 78px; }
+[data-f="link"] .exemplo-faixa { padding: 14px 20px; font-size: 22px; }
+[data-f="link"] .exemplo-marca { left: 75%; font-size: 120px; }
+
+/* imagem da página inicial: sem foto, com o ícone do site em destaque */
+.foto-vazia {
+  background:
+    radial-gradient(circle at 80% 22%, rgb(54 179 126 / .5) 0 170px, transparent 171px),
+    radial-gradient(circle at 97% 97%, rgb(242 177 54 / .92) 0 112px, transparent 113px),
+    var(--verde-800);
+}
+.foto-vazia::after { display: none; }
+.foto-vazia .enfeite {
+  position: absolute; top: 50%; right: 96px; width: 300px; height: 300px;
+  border-radius: 68px; transform: translateY(-50%) rotate(8deg);
+  box-shadow: 0 40px 70px -24px rgb(0 0 0 / .6);
+}
+
+/* endereço oficial do site embaixo do nome (só quando site.url está preenchido) */
+.marca small { display: block; margin-top: .34em; font: 600 .6em/1.1 var(--texto); color: rgb(255 255 255 / .72); letter-spacing: .01em; }
