@@ -138,22 +138,32 @@ def sem_disfarce(texto):
 
 def trechos_sensiveis(c):
     """As frases da vaquinha que falam de contato, link ou pagamento."""
-    pix, anuncio = c.get("pix") or {}, c.get("anuncio") or {}
+    pix, automatico, anuncio = c.get("pix") or {}, c.get("mercadopago") or {}, c.get("anuncio") or {}
     textos = [c.get(k) for k in ("titulo", "resumo", "beneficiario", "categoria", "capa_descricao")]
     textos += [*(c.get("historia") or []), *(g.get("item") for g in c.get("uso_do_dinheiro") or []),
-               pix.get("relacao"), anuncio.get("frase")]
+               pix.get("relacao"), automatico.get("relacao"), anuncio.get("frase")]
     # Onde a frase ou o parágrafo seguinte começa com número não há divisão: um telefone em pedaços continua inteiro.
     juntos = re.sub(r"\n+(?=[^\w\n]{0,3}\d)", " ", "\n".join(str(t) for t in textos if t))
     frases = [curto(f, 10_000) for f in re.sub(r"([.!?…;])\s+(?!\d)", r"\1\n", juntos).split("\n")]
     return [f for f in frases if SENSIVEL.search(sem_disfarce(f))]
 
 
-def destino(c):
-    """Para onde vai o dinheiro: (chave, titular, cidade) do PIX e (conta, titular) da InfinitePay."""
-    pix, infinite = c.get("pix") or {}, c.get("infinitepay") or {}
-    tag = curto(infinite.get("tag"), 200).lstrip("$")
-    return (tuple(curto(pix.get(k), 200) for k in ("chave", "titular", "cidade")),
-            (f"InfinitePay ${tag}" if tag else "", curto(infinite.get("titular"), 200)))
+def chave_da(c):
+    """(chave, titular, cidade) do PIX comum de uma vaquinha. Com o PIX automático ligado, é a reserva."""
+    return tuple(curto((c.get("pix") or {}).get(k), 200) for k in ("chave", "titular", "cidade"))
+
+
+def conta_do(site):
+    """(número, titular, servidor) do PIX automático. Vale para todas as vaquinhas que usam."""
+    return tuple(curto((site.get("pagamentos") or {}).get(k), 200) for k in ("conta", "titular", "servidor"))
+
+
+def destino(c, site):
+    """Para onde vai o dinheiro de uma vaquinha, em palavras. Vazio se ela não recebe."""
+    (chave, dono, _), (conta, titular, _) = chave_da(c), conta_do(site)
+    if not gerar.automatica(c):
+        return f"{chave}, de {dono}" if chave else ""
+    return f"a conta nº {conta} do Mercado Pago, de {titular}" + (f". De reserva, para {chave}, de {dono}" if chave else "")
 
 
 def fotos_de(c, arquivos):
@@ -169,7 +179,14 @@ def o_que_confirmar(antes, depois, arquivos_antes, arquivos_agora):
     dinheiro, resto = [], []
     if antes is None:
         resto.append("Primeira publicação do site.")
-        antes = {"site": depois["site"], "campanhas": []}
+        antes = {"site": {**depois["site"], "pagamentos": None}, "campanhas": []}
+
+    era, agora = conta_do(antes["site"]), conta_do(depois["site"])
+    if era != agora:
+        dinheiro.append((f"Conta do PIX automático: agora é a nº {agora[0]} do Mercado Pago, de {agora[1]}, pelo servidor {agora[2]}. "
+                         if any(agora) else "O PIX automático foi tirado do site. ")
+                        + (f"Antes era a nº {era[0]}, de {era[1]}, pelo servidor {era[2]}." if any(era)
+                           else "Confira se este é o endereço do seu servidor, na Cloudflare."))
 
     velhas = {c["id"]: c for c in antes["campanhas"]}
     for c in depois["campanhas"]:
@@ -179,15 +196,20 @@ def o_que_confirmar(antes, depois, arquivos_antes, arquivos_agora):
             if exemplo:
                 resto.append(f"Vaquinha de exemplo: {nome}.")
             else:
-                contas = " e para ".join(f"{onde}, de {titular}" for onde, titular, *_ in destino(c) if onde)
-                dinheiro.append(f"Vaquinha nova, {nome}: o dinheiro vai para {contas}." if contas
+                vai = destino(c, depois["site"])
+                dinheiro.append(f"Vaquinha nova, {nome}: o dinheiro vai para {vai}." if vai
                                 else f"Vaquinha nova, já encerrada: {nome}.")
             continue
-        for forma, tirado, era, agora in zip(("O PIX", "A InfinitePay"), ("foi tirado", "foi tirada"), destino(velha), destino(c)):
-            if era != agora:
-                dinheiro.append((f"{forma} de {nome} mudou: agora o dinheiro vai para {agora[0]}, de {agora[1]}. " if agora[0]
-                                 else f"{forma} de {nome} {tirado}. ")
-                                + (f"Antes ia para {era[0]}, de {era[1]}." if era[0] else "Antes não tinha."))
+        automatico = gerar.automatica(c)
+        if gerar.automatica(velha) != automatico:
+            dinheiro.append(f"O PIX automático de {nome} foi {'ligado' if automatico else 'desligado'}. "
+                            f"Agora o dinheiro vai para {destino(c, depois['site']) or 'lugar nenhum'}.")
+        era, agora = chave_da(velha), chave_da(c)
+        if era != agora:
+            forma = "O PIX de reserva" if automatico else "O PIX"
+            dinheiro.append((f"{forma} de {nome} mudou: agora o dinheiro vai para {agora[0]}, de {agora[1]}. " if agora[0]
+                             else f"{forma} de {nome} foi tirado. ")
+                            + (f"Antes ia para {era[0]}, de {era[1]}." if era[0] else "Antes não tinha."))
         if fotos_de(c, arquivos_agora) - fotos_de(velha, arquivos_antes):
             resto.append(f"Foto nova em {nome}.")
         conhecidos = {f.lower() for f in trechos_sensiveis(velha)}
@@ -197,7 +219,7 @@ def o_que_confirmar(antes, depois, arquivos_antes, arquivos_agora):
     site_antes, site = antes["site"], depois["site"]
     for campo in [*site, *(k for k in site_antes if k not in site)]:
         era, agora = site_antes.get(campo), site.get(campo)
-        if (era or "") != (agora or ""):
+        if campo != "pagamentos" and (era or "") != (agora or ""):
             resto.append(f"Dados do site, {ROTULOS.get(campo, curto(campo, 40))}: "
                          + (f"era “{curto(era)}”, " if era else "estava vazio, ")
                          + (f"agora é “{curto(agora)}”." if agora else "agora fica vazio."))

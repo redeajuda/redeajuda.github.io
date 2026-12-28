@@ -23,7 +23,7 @@ RAIZ = pathlib.Path(__file__).resolve().parent.parent
 TIPOS = {
     ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
     ".js": "text/javascript; charset=utf-8", ".txt": "text/plain; charset=utf-8",
-    ".xml": "application/xml", ".svg": "image/svg+xml", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".xml": "application/xml", ".json": "application/json", ".svg": "image/svg+xml", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
     ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif", ".woff2": "font/woff2",
 }
 
@@ -109,10 +109,13 @@ class Pagina(http.server.BaseHTTPRequestHandler):
             return self.enviar(200, arquivo, caminho, com_corpo)
         return self.enviar(404, None, caminho, com_corpo)
 
+    def ler(self, arquivo):
+        return arquivo.read_bytes()
+
     def enviar(self, codigo, arquivo, caminho, com_corpo, extras=()):
         if codigo == 404 and (self.pasta / "404.html").is_file():
             arquivo = self.pasta / "404.html"
-        corpo = arquivo.read_bytes() if arquivo else b""
+        corpo = self.ler(arquivo) if arquivo else b""
         try:
             regras = ler_cabecalhos((self.pasta / "_headers").read_text(encoding="utf-8"))
         except OSError:

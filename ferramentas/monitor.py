@@ -13,7 +13,8 @@ python ferramentas/publicar_github.py --trazer. Lá, o próprio GitHub também f
 
 O que ele olha:
   - cada arquivo do site, byte a byte, contra a pasta publicar/;
-  - a chave PIX e a conta da InfinitePay de cada campanha, com os titulares, contra dados/chaves-pix-conferidas.json;
+  - a chave PIX e o servidor do PIX automático de cada campanha, contra dados/chaves-pix-conferidas.json;
+  - se o servidor do PIX automático responde e se recebe mesmo na conta do Mercado Pago que foi conferida;
   - se quem chega pelo aplicativo do Facebook recebe a mesma página que os outros;
   - cabeçalhos de segurança, certificado, https, security.txt e DNS (no endereço gratuito do
     GitHub, os cabeçalhos e o DNS são dele: não há o que conferir).
@@ -292,6 +293,8 @@ def conferir_arquivos(base, locais, rel):
 # ---------------------------------------------------------------- PIX
 
 LINK_DE_PAGAMENTO = re.compile(r"infinitepay|mpago|mercadopago|pagseguro|pagbank|picpay|paypal", re.I)
+# Como a conta do PIX automático fica escrita em dados/chaves-pix-conferidas.json (chaves_publicadas, no gerar.py).
+CONTA_AUTOMATICA = re.compile(r"conta (\d+) do Mercado Pago, em (https://\S+)")
 
 
 class LeitorPix(html.parser.HTMLParser):
@@ -300,7 +303,7 @@ class LeitorPix(html.parser.HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.chaves, self.titulares, self.exemplo, self._lendo = set(), set(), False, False
-        self.contas, self.donos = set(), set()     # InfinitePay
+        self.automatica, self.servidores, self.links = False, set(), set()
 
     def handle_starttag(self, tag, atributos):
         a = dict(atributos)
@@ -308,13 +311,12 @@ class LeitorPix(html.parser.HTMLParser):
         if a.get("data-chave") is not None:
             self.chaves.add(a["data-chave"].strip())
             self.titulares.add((a.get("data-titular") or "").strip())
-        if a.get("data-infinitepay") is not None:
-            self.contas.add(a["data-infinitepay"].strip())
-            self.donos.add((a.get("data-infinitepay-titular") or "").strip())
-        # O site não tem link de pagamento: a página da InfinitePay só abre pelo botão. Se aparecer um, alguém pôs.
+        self.automatica = self.automatica or "data-automatico" in a
+        if tag == "meta" and a.get("name") == "servidor-de-pagamentos":
+            self.servidores.add((a.get("content") or "").strip())
+        # O site não tem link de pagamento: o PIX é feito na própria página. Se aparecer um, alguém pôs.
         if LINK_DE_PAGAMENTO.search(a.get("href") or ""):
-            self.contas.add(a["href"].strip())
-            self.donos.add("link estranho na página")
+            self.links.add(a["href"].strip())
         self.exemplo = self.exemplo or "faixa-exemplo" in classes
         self._lendo = tag == "code" and (a.get("id") == "chave-pix" or "chave-solta" in classes)
 
@@ -325,13 +327,14 @@ class LeitorPix(html.parser.HTMLParser):
 
 
 def conferir_pix(paginas, rel):
+    """Confere para onde vai o dinheiro em cada página. Devolve as contas do PIX automático: servidor -> (número, titular)."""
     try:
         conferidas = json.loads(TRAVA_PIX.read_text(encoding="utf-8"))["campanhas"]
     except (OSError, ValueError, KeyError, TypeError):
         conferidas = {}
     if not isinstance(conferidas, dict):
         conferidas = {}
-    certas, erradas, exemplos, avisados = set(), set(), set(), set()
+    certas, erradas, exemplos, avisados, automaticas = set(), set(), set(), set(), {}
     for (nome, visitante), r in sorted(paginas.items()):     # "computador" vem antes de "facebook"
         leitor = LeitorPix()
         leitor.feed(r.corpo.decode("utf-8", "replace"))
@@ -342,9 +345,15 @@ def conferir_pix(paginas, rel):
             continue
         esperado = conferidas.get(cid) if isinstance(conferidas.get(cid), dict) else {}
         onde = f"/{nome}" + (", só para quem vem do Facebook" if visitante == "facebook" else "")
+        automatico = CONTA_AUTOMATICA.fullmatch(esperado.get("automatico") or "")
+        titular = esperado.get("automatico_titular")
+        if leitor.automatica and automatico:
+            automaticas[automatico.group(2)] = automatico.group(1), titular
         for forma, contas, donos, conta_certa, dono_certo in (
                 ("PIX", leitor.chaves, leitor.titulares, esperado.get("chave"), esperado.get("titular")),
-                ("INFINITEPAY", leitor.contas, leitor.donos, esperado.get("infinitepay"), esperado.get("infinitepay_titular"))):
+                ("PIX AUTOMÁTICO", leitor.servidores if leitor.automatica else (), {titular or "sem conferência"},
+                 automatico and automatico.group(2), titular),
+                ("LINK DE PAGAMENTO", leitor.links, {"o site não usa link"}, None, None)):
             no_ar = f"{', '.join(sorted(contas))} ({', '.join(sorted(donos))})"
             if not contas or (nome, no_ar) in avisados:
                 continue
@@ -363,6 +372,37 @@ def conferir_pix(paginas, rel):
         rel.certo(f"Destino do dinheiro certo em {len(certas)} campanha(s): {', '.join(sorted(certas))}.")
     if exemplos:
         rel.atencao(f"Campanha de exemplo no ar: {', '.join(sorted(exemplos))}. Apague antes de divulgar.")
+    return automaticas
+
+
+def conferir_servidor(endereco, conta, titular, rel):
+    """O servidor do PIX automático responde, e recebe mesmo na conta que o site mostra?"""
+    try:
+        r = pedir(endereco + "/conta")
+        if r.status in (429, 500, 502, 503, 504):
+            raise SemResposta(f"resposta {r.status}")
+        s = json.loads(r.corpo)
+        if not isinstance(s, dict) or s.get("servidor") != "pagamentos-das-vaquinhas":
+            raise ValueError
+    except SemResposta as erro:
+        rel.alerta(f"O servidor de pagamentos não respondeu ({erro}). Enquanto ele não volta, só recebem as campanhas com chave PIX de "
+                   f"reserva. Abra {endereco} e veja a conta da Cloudflare.")
+        return
+    except ValueError:
+        rel.alerta(f"O endereço do servidor de pagamentos respondeu outra coisa: {endereco}. Se o servidor não foi apagado de "
+                   "propósito, siga \"SE ALGO DER ERRADO\" no SEGURANCA.txt.")
+        return
+    if s.get("conta") and s["conta"] != conta:
+        rel.alerta(f"CONTA TROCADA (PIX AUTOMÁTICO): o servidor está recebendo na conta nº {s['conta']}, de {s.get('nome') or 'nome não informado'}; "
+                   f"a certa é a nº {conta}, de {titular}. Se não foi o dono que trocou, PARE AS DOAÇÕES e siga \"SE ALGO DER ERRADO\" no SEGURANCA.txt.")
+    elif not s.get("pronto"):
+        rel.alerta(f"O PIX automático está parado: abra {endereco} para ver o que falta arrumar.")
+    elif not s.get("conta"):
+        rel.atencao("O servidor de pagamentos responde, mas ainda não disse em qual conta do Mercado Pago recebe.")
+    else:
+        rel.certo(f"PIX automático recebendo na conta certa: nº {conta}, de {titular}.")
+    if s.get("aviso") != "ok":
+        rel.atencao(f"Os avisos do Mercado Pago não estão chegando ao servidor. As doações entram mesmo assim, só que mais devagar. Veja em {endereco}.")
 
 
 # ---------------------------------------------------------------- cabeçalhos, https e security.txt
@@ -592,7 +632,8 @@ def abrir_janela(texto):
 
 def conferir_tudo(base, rel, parecidos=False):
     paginas = conferir_arquivos(base, arquivos_daqui(), rel)
-    conferir_pix(paginas, rel)
+    for servidor_do_pix, (conta, titular) in conferir_pix(paginas, rel).items():
+        conferir_servidor(servidor_do_pix, conta, titular, rel)
 
     def tentar(o_que, conferir, *dados):
         """Uma demora da rede numa conferência não pode derrubar as outras nem virar alerta."""
