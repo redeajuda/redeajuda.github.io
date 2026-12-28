@@ -10,13 +10,13 @@
     "responsavel": "",
     "url": "https://redeajuda.github.io",
     "hsts_preload": false,
-    "doacao_minima": 20,
+    "doacao_minima": 10,
     "valores_sugeridos": [
+      10,
       20,
       30,
       50,
       100,
-      150,
       200
     ],
     "meta_pixel": "",
