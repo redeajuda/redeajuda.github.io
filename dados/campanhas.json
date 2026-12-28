@@ -33,7 +33,7 @@
   "campanhas": [
     {
       "id": "ajude-geisivania",
-      "status": "aberta",
+      "status": "encerrada",
       "titulo": "Ajude Geisivania",
       "resumo": "Após ficar sem andar por motivos de uma cirurgia, Geisivania necessita de um guincho para ajudar em seu cotidiano",
       "categoria": "Saúde",
@@ -51,8 +51,8 @@
       "uso_do_dinheiro": [],
       "mercadopago": {
         "ligado": true,
-        "valor": 0,
-        "doacoes": 0,
+        "valor": 20,
+        "doacoes": 1,
         "em": "2026-12-28"
       }
     }
