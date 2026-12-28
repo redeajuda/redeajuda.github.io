@@ -5,7 +5,7 @@ A parte do site que roda no GitHub. Quem chama é o .github/workflows/publicar.y
 
   python3 ferramentas/no_github.py montar    a cada mudança: confere, gera o site e diz se ela só pode ir ao ar
                                              depois de confirmada na conta do GitHub
-  python3 ferramentas/no_github.py vigiar    uma vez por dia: gera de novo a versão publicada e compara com o ar
+  python3 ferramentas/no_github.py vigiar    quatro vezes por dia: gera de novo a versão publicada e compara com o ar
 
 A comparação é sempre com a versão que está no ar, e não com a mudança anterior: quem tiver a chave do painel não
 consegue esconder uma troca de PIX atrás de várias mudanças pequenas.
@@ -37,6 +37,7 @@ AMBIENTE = "aprovacao"
 ENDERECO_DA_API = "https://api.github.com"
 VERSAO_DA_API = "2026-03-10"
 CACHE_DO_SITE = 30 * 60     # segundos: depois de publicar, o ar ainda pode mostrar a página antiga por alguns minutos
+ESPERA_DA_VIGIA = 5 * 60    # segundos entre a primeira conferência que não deu certo e a segunda
 
 # Contato, link ou conversa de pagamento no meio do texto: é por aí que um golpista mandaria doar em outro lugar.
 # É lido depois de sem_disfarce(), que só deixa letras minúsculas e sem acento. A mesma regra está no assets/painel.js.
@@ -154,13 +155,21 @@ def chave_da(c):
 
 
 def conta_do(site):
-    """(número, titular, servidor) do PIX automático. Vale para todas as vaquinhas que usam."""
-    return tuple(curto((site.get("pagamentos") or {}).get(k), 200) for k in ("conta", "titular", "servidor"))
+    """(número, titular, servidor, selos) do PIX automático. Vale para todas as vaquinhas que usam. Os selos dizem em quais
+    chaves PIX o destino está travado (selos_pix, no gerar.py)."""
+    p = site.get("pagamentos") or {}
+    selos = p.get("selos_pix") if isinstance(p.get("selos_pix"), list) else ""
+    return (*(curto(p.get(k), 200) for k in ("conta", "titular", "servidor")), curto(selos, 200))
+
+
+def trava_em(selos):
+    """Em palavras. O começo do selo é o mesmo que o painel mostra."""
+    return ("travado na chave PIX de selo " + ", ".join(selo.strip()[:8] for selo in selos.split(","))) if selos else "sem trava"
 
 
 def destino(c, site):
     """Para onde vai o dinheiro de uma vaquinha, em palavras. Vazio se ela não recebe."""
-    (chave, dono, _), (conta, titular, _) = chave_da(c), conta_do(site)
+    (chave, dono, _), (conta, titular, _, _) = chave_da(c), conta_do(site)
     if not gerar.automatica(c):
         return f"{chave}, de {dono}" if chave else ""
     return f"a conta nº {conta} do Mercado Pago, de {titular}" + (f". De reserva, para {chave}, de {dono}" if chave else "")
@@ -182,11 +191,15 @@ def o_que_confirmar(antes, depois, arquivos_antes, arquivos_agora):
         antes = {"site": {**depois["site"], "pagamentos": None}, "campanhas": []}
 
     era, agora = conta_do(antes["site"]), conta_do(depois["site"])
-    if era != agora:
+    if era[:3] != agora[:3]:
         dinheiro.append((f"Conta do PIX automático: agora é a nº {agora[0]} do Mercado Pago, de {agora[1]}, pelo servidor {agora[2]}. "
                          if any(agora) else "O PIX automático foi tirado do site. ")
                         + (f"Antes era a nº {era[0]}, de {era[1]}, pelo servidor {era[2]}." if any(era)
                            else "Confira se este é o endereço do seu servidor, na Cloudflare."))
+    if era[3] != agora[3] and any(agora[:3]):
+        dinheiro.append(f"Destino do PIX automático: agora está {trava_em(agora[3])}."
+                        + (f" Antes estava {trava_em(era[3])}. Só confirme se foi você que refez o teste de R$ 1,00 no painel e o "
+                           "dinheiro dele chegou na sua conta." if any(era[:3]) else " É o selo que o painel mostrou no teste."))
 
     velhas = {c["id"]: c for c in antes["campanhas"]}
     for c in depois["campanhas"]:
@@ -357,17 +370,30 @@ def vigiar(api):
     if quando:
         idade = datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(quando.replace("Z", "+00:00"))
         if idade.total_seconds() < CACHE_DO_SITE:
-            print("O site acabou de ser publicado. A conferência fica para amanhã.")
+            print("O site acabou de ser publicado. A conferência fica para a próxima vez.")
             return 0
     git("fetch", "--quiet", "--depth=1", "origin", no_ar)
     with tempfile.TemporaryDirectory(prefix="no-ar-", ignore_cleanup_errors=True) as pasta:
         git("worktree", "add", "--quiet", "--force", "--detach", pasta, no_ar)
         ambiente = {**os.environ, "SOURCE_DATE_EPOCH": dia_da_versao(no_ar)}
+
+        def rodar(*comando):
+            return subprocess.run([sys.executable, *comando], cwd=pasta, env=ambiente).returncode
+
+        conferencia = ["ferramentas/monitor.py"]
+        # O PIX de prova é só uma vez por dia. O monitor é o da versão publicada, que pode ser de antes dele existir.
+        if os.environ.get("PROVAR_PIX") == "true" and "--provar-pix" in pathlib.Path(pasta, *conferencia).read_text(encoding="utf-8"):
+            conferencia.append("--provar-pix")
         with sem_comandos():
-            for comando in (["gerar.py", "--confirmar-pix", "--so-previa"], ["ferramentas/monitor.py"]):
-                codigo = subprocess.run([sys.executable, *comando], cwd=pasta, env=ambiente).returncode
-                if codigo:
-                    break
+            codigo = rodar("gerar.py", "--confirmar-pix", "--so-previa")
+            if not codigo and rodar(*conferencia):
+                # Uma falha de rede não pode virar um e-mail de susto. O que é problema de verdade continua lá.
+                print(f"\nAlgo não conferiu. Tentando de novo em {ESPERA_DA_VIGIA // 60} minutos.\n", flush=True)
+                time.sleep(ESPERA_DA_VIGIA)
+                codigo = rodar(*conferencia)
+    if codigo and versao_no_ar(api)[0] != no_ar:
+        print("O site mudou durante a conferência. Ela fica para a próxima vez.")
+        return 0
     if codigo:
         raise Parar("O site no ar não está igual ao que foi publicado, ou não abriu. Leia o resultado acima e siga "
                     "SE ALGO DER ERRADO, no SEGURANCA.txt.")

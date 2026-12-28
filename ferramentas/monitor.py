@@ -6,10 +6,11 @@ Vigia do site: confere se o que está no ar é exatamente o que você publicou.
   python ferramentas/monitor.py               confere o endereço que está em dados/campanhas.json
   python ferramentas/monitor.py --parecidos   procura também domínios parecidos com o seu
   python ferramentas/monitor.py --janela      abre uma janela se achar algo grave (para rodar agendado)
+  python ferramentas/monitor.py --provar-pix  pede também um PIX de R$ 1,00, sem pagar, e vê para quem ele iria
   python ferramentas/monitor.py --url http://localhost:8768    confere a prévia no seu computador
 
 No endereço gratuito do GitHub o cliente publica sozinho, pelo painel. Rode antes, para ter aqui a versão dele:
-python ferramentas/publicar_github.py --trazer. Lá, o próprio GitHub também faz esta conferência uma vez por dia.
+python ferramentas/publicar_github.py --trazer. Lá, o próprio GitHub também faz esta conferência, quatro vezes por dia.
 
 O que ele olha:
   - cada arquivo do site, byte a byte, contra a pasta publicar/;
@@ -21,11 +22,13 @@ O que ele olha:
 
 Termina com 0 (nada grave), 1 (algo grave) ou 2 (não deu para conferir).
 O último resultado fica em dados/monitor-ultimo.txt: agendado, ele roda sem abrir nada na tela.
-Ele só lê páginas públicas. As consultas de DNS vão para cloudflare-dns.com ou dns.google.
+Ele só lê páginas públicas, menos no --provar-pix. As consultas de DNS vão para cloudflare-dns.com ou dns.google.
 """
 import argparse
+import binascii
 import concurrent.futures
 import datetime
+import hashlib
 import html.parser
 import http.client
 import json
@@ -135,7 +138,7 @@ def conectar_https(host, porta=443):
             raise
 
 
-def _pedir(url, visitante, saltos, extras):
+def _pedir(url, visitante, saltos, extras, corpo):
     p = urllib.parse.urlsplit(url)
     if p.scheme == "https":
         con = http.client.HTTPSConnection(p.hostname, p.port, timeout=15)
@@ -143,26 +146,26 @@ def _pedir(url, visitante, saltos, extras):
     else:
         con = http.client.HTTPConnection(p.hostname, p.port, timeout=15)
     try:
-        con.request("GET", (p.path or "/") + (f"?{p.query}" if p.query else ""),
+        con.request("GET" if corpo is None else "POST", (p.path or "/") + (f"?{p.query}" if p.query else ""), corpo,
                     headers={"Accept-Encoding": "identity", **VISITANTES[visitante], **(extras or {})})
         r = con.getresponse()
-        corpo = r.read(LIMITE)
+        recebido = r.read(LIMITE)
         cabecalhos = {}
         for nome, valor in r.getheaders():
             cabecalhos.setdefault(nome.lower(), []).append(valor)
     finally:
         con.close()
     destino = urllib.parse.urljoin(url, (cabecalhos.get("location") or [""])[0])
-    if r.status in (301, 302, 303, 307, 308) and saltos and urllib.parse.urlsplit(destino)[:2] == p[:2]:
-        return _pedir(destino, visitante, saltos - 1, extras)
-    return Resposta(r.status, cabecalhos, corpo, url)
+    if r.status in (301, 302, 303, 307, 308) and saltos and corpo is None and urllib.parse.urlsplit(destino)[:2] == p[:2]:
+        return _pedir(destino, visitante, saltos - 1, extras, None)
+    return Resposta(r.status, cabecalhos, recebido, url)
 
 
-def pedir(url, visitante="computador", saltos=3, extras=None, tentativas=3):
-    """GET que só segue redirecionamento dentro do mesmo site."""
+def pedir(url, visitante="computador", saltos=3, extras=None, tentativas=3, corpo=None):
+    """GET que só segue redirecionamento dentro do mesmo site. Com corpo, vira um POST."""
     for n in range(tentativas):
         try:
-            return _pedir(url, visitante, saltos, extras)
+            return _pedir(url, visitante, saltos, extras, corpo)
         except (OSError, http.client.HTTPException) as erro:
             ultimo = erro
             if isinstance(erro, ssl.SSLCertVerificationError):
@@ -294,7 +297,7 @@ def conferir_arquivos(base, locais, rel):
 
 LINK_DE_PAGAMENTO = re.compile(r"infinitepay|mpago|mercadopago|pagseguro|pagbank|picpay|paypal", re.I)
 # Como a conta do PIX automático fica escrita em dados/chaves-pix-conferidas.json (chaves_publicadas, no gerar.py).
-CONTA_AUTOMATICA = re.compile(r"conta (\d+) do Mercado Pago, em (https://\S+)")
+CONTA_AUTOMATICA = re.compile(r"conta (\d+) do Mercado Pago, em (https://[^\s,]+)(?:, só com o selo ([0-9a-f, ]+))?")
 
 
 class LeitorPix(html.parser.HTMLParser):
@@ -326,8 +329,38 @@ class LeitorPix(html.parser.HTMLParser):
             self._lendo = False
 
 
+def separar_campos(texto):
+    """Os campos de um código PIX, ou de um pedaço dele: número -> valor. None se algum estiver quebrado ou repetido."""
+    campos, i = {}, 0
+    while i < len(texto):
+        numero, tamanho = texto[i:i + 2], texto[i + 2:i + 4]
+        if not re.fullmatch(r"[0-9]{4}", numero + tamanho) or numero in campos or len(texto) < i + 4 + int(tamanho):
+            return None
+        campos[numero] = texto[i + 4:i + 4 + int(tamanho)]
+        i += 4 + int(tamanho)
+    return campos
+
+
+def selo_do_codigo(codigo):
+    """A impressão digital da chave PIX que recebe o dinheiro de um código, ou "" se houver qualquer outro destino dentro
+    dele. É a mesma conta do seloDoCodigo, no assets/site.js, que explica o porquê de cada recusa."""
+    bruto = str(codigo or "").strip().encode("utf-8", "replace")
+    if not re.fullmatch(rb"000201.+6304[0-9A-Fa-f]{4}", bruto) or f"{binascii.crc_hqx(bruto[:-4], 0xFFFF):04X}" != bruto[-4:].decode().upper():
+        return ""
+    leituras = [lida for lida in map(separar_campos, (bruto.decode("latin-1"), bruto.decode("utf-8", "replace"))) if lida]
+    chaves = set()
+    for campos in leituras:
+        contas = [separar_campos(v) or {} for n, v in campos.items() if not (n < "02" or "51" < n < "64")]
+        so_a_chave = len(contas) == 1 and contas[0].get("00", "").lower() == "br.gov.bcb.pix" and max(contas[0]) <= "02"
+        chaves.add(contas[0].get("01", "").strip().lower() if so_a_chave else "")
+    if len(chaves) != 1 or chaves == {""}:
+        return ""
+    return hashlib.sha256(f"chave PIX {chaves.pop()}".encode("utf-8")).hexdigest()[:32]
+
+
 def conferir_pix(paginas, rel):
-    """Confere para onde vai o dinheiro em cada página. Devolve as contas do PIX automático: servidor -> (número, titular)."""
+    """Confere para onde vai o dinheiro em cada página. Devolve as contas do PIX automático: servidor -> (número, titular,
+    selos das chaves PIX em que o destino está travado)."""
     try:
         conferidas = json.loads(TRAVA_PIX.read_text(encoding="utf-8"))["campanhas"]
     except (OSError, ValueError, KeyError, TypeError):
@@ -348,7 +381,7 @@ def conferir_pix(paginas, rel):
         automatico = CONTA_AUTOMATICA.fullmatch(esperado.get("automatico") or "")
         titular = esperado.get("automatico_titular")
         if leitor.automatica and automatico:
-            automaticas[automatico.group(2)] = automatico.group(1), titular
+            automaticas[automatico.group(2)] = automatico.group(1), titular, re.findall(r"[0-9a-f]+", automatico.group(3) or "")
         for forma, contas, donos, conta_certa, dono_certo in (
                 ("PIX", leitor.chaves, leitor.titulares, esperado.get("chave"), esperado.get("titular")),
                 ("PIX AUTOMÁTICO", leitor.servidores if leitor.automatica else (), {titular or "sem conferência"},
@@ -375,7 +408,7 @@ def conferir_pix(paginas, rel):
     return automaticas
 
 
-def conferir_servidor(endereco, conta, titular, rel):
+def conferir_servidor(endereco, conta, titular, selos, rel):
     """O servidor do PIX automático responde, e recebe mesmo na conta que o site mostra?"""
     try:
         r = pedir(endereco + "/conta")
@@ -401,8 +434,38 @@ def conferir_servidor(endereco, conta, titular, rel):
         rel.atencao("O servidor de pagamentos responde, mas ainda não disse em qual conta do Mercado Pago recebe.")
     else:
         rel.certo(f"PIX automático recebendo na conta certa: nº {conta}, de {titular}.")
+    if selos and s.get("chave") and s["chave"] not in selos:
+        rel.alerta(f"O último PIX automático ia para outra chave PIX (selo {str(s['chave'])[:8]}), e não para a que foi conferida "
+                   f"({', '.join(selo[:8] for selo in selos)}). O site não mostra esse PIX: por enquanto, só recebem as campanhas com chave de "
+                   "reserva. Se o dono mudou as chaves PIX dele no Mercado Pago, é só refazer o teste de R$ 1,00 no painel. Se não "
+                   "mudou, alguém pode ter entrado na conta da Cloudflare: siga \"SE ALGO DER ERRADO\" no SEGURANCA.txt.")
     if s.get("aviso") != "ok":
         rel.atencao(f"Os avisos do Mercado Pago não estão chegando ao servidor. As doações entram mesmo assim, só que mais devagar. Veja em {endereco}.")
+
+
+def provar_pix(endereco, base, selos, rel):
+    """Pede um PIX de R$ 1,00, igual ao do teste do painel, e vê para qual chave ele iria. Ninguém paga, e ele vence sozinho.
+    Um servidor invadido pode mentir quando perguntam a conta; o código do PIX é o que ele entrega para quem doa."""
+    pedido = {"vaquinha": "_teste", "valor": 100, "email": f"vigia@{urllib.parse.urlsplit(base).hostname}"}
+    try:
+        r = pedir(endereco + "/doar", tentativas=1, corpo=json.dumps(pedido).encode("ascii"), extras={"Origin": base, "Content-Type": "text/plain"})
+        resposta = json.loads(r.corpo)
+        codigo, motivo = resposta.get("codigo"), resposta.get("erro") or f"resposta {r.status}"
+    except (SemResposta, ValueError, AttributeError) as erro:
+        codigo, motivo = "", str(erro)
+    selo = selo_do_codigo(codigo)
+    if not codigo:
+        rel.atencao(f"O servidor não fez o PIX de prova ({motivo}). Se isso se repetir, faça uma doação de teste pelo site.")
+    elif not selos:
+        rel.atencao("O destino do PIX automático não está travado: no painel, em PIX automático, refaça o teste de R$ 1,00."
+                    if selo else "O PIX automático não diz a chave de quem recebe. Neste formato, o destino não pode ser travado.")
+    elif selo in selos:
+        rel.certo(f"PIX de prova: o dinheiro iria para a chave conferida (selo {selo[:8]}).")
+    else:
+        rel.alerta(f"DESTINO TROCADO: o PIX que o servidor fez agora iria para outra chave (selo {selo[:8] or 'ilegível'}), e não para a "
+                   f"conferida ({', '.join(s[:8] for s in selos)}). O site não mostra esse PIX para ninguém, mas o PIX automático está parado. Se "
+                   "o dono mudou as chaves PIX dele no Mercado Pago, é só refazer o teste de R$ 1,00 no painel. Se não mudou, siga "
+                   "\"SE ALGO DER ERRADO\" no SEGURANCA.txt.")
 
 
 # ---------------------------------------------------------------- cabeçalhos, https e security.txt
@@ -630,10 +693,12 @@ def abrir_janela(texto):
         subprocess.run(["notify-send", "-u", "critical", "Vigia da vaquinha", texto], check=False)
 
 
-def conferir_tudo(base, rel, parecidos=False):
+def conferir_tudo(base, rel, parecidos=False, provar=False):
     paginas = conferir_arquivos(base, arquivos_daqui(), rel)
-    for servidor_do_pix, (conta, titular) in conferir_pix(paginas, rel).items():
-        conferir_servidor(servidor_do_pix, conta, titular, rel)
+    for servidor_do_pix, (conta, titular, selos) in conferir_pix(paginas, rel).items():
+        conferir_servidor(servidor_do_pix, conta, titular, selos, rel)
+        if provar:
+            provar_pix(servidor_do_pix, base, selos, rel)
 
     def tentar(o_que, conferir, *dados):
         """Uma demora da rede numa conferência não pode derrubar as outras nem virar alerta."""
@@ -664,6 +729,7 @@ def main(argv=None):
     ler.add_argument("--url", help="confere outro endereço (ex.: http://localhost:8768)")
     ler.add_argument("--parecidos", action="store_true", help="procura domínios parecidos com o seu")
     ler.add_argument("--janela", action="store_true", help="abre uma janela se achar algo grave")
+    ler.add_argument("--provar-pix", action="store_true", help="pede um PIX de R$ 1,00, sem pagar, e vê para quem ele iria")
     op = ler.parse_args(argv)
     # Agendado com pythonw não existe tela para escrever; e um emoji no texto não pode derrubar o monitor.
     if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
@@ -693,7 +759,7 @@ def main(argv=None):
                            "ou há mudança esperando a confirmação dele. Rode antes: python ferramentas/publicar_github.py --trazer")
     rel = Relatorio()
     try:
-        conferir_tudo(base, rel, op.parecidos)
+        conferir_tudo(base, rel, op.parecidos, op.provar_pix)
     except SemResposta as erro:
         try:
             consultar_dns("example.com", "A")
