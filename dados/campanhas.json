@@ -20,7 +20,15 @@
       200
     ],
     "meta_pixel": "",
-    "meta_verificacao": ""
+    "meta_verificacao": "",
+    "pagamentos": {
+      "servidor": "https://pagamentos.redeajuda.workers.dev",
+      "conta": "2699386114",
+      "titular": "Maria Julia Pereira Portela",
+      "selos_pix": [
+        "da2efbddf3fa85c3756bd5d0bf53df21"
+      ]
+    }
   },
   "campanhas": []
 }
