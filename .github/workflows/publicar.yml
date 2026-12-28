@@ -1,4 +1,4 @@
-# Publica o site a cada mudança e, uma vez por dia, confere o que está no ar.
+# Publica o site a cada mudança e, quatro vezes por dia, confere o que está no ar.
 #
 # Este arquivo é preparado por ferramentas/publicar_github.py, que preenche PROGRAMA. Não edite à mão no GitHub.
 # A chave do painel não consegue mudar este arquivo nem dar a confirmação: só a conta do GitHub consegue.
@@ -8,7 +8,8 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "23 9 * * *" # 6h23 no horário de Brasília
+    - cron: "23 9 * * *" # 6h23 no horário de Brasília: a conferência mais completa, com o PIX de prova
+    - cron: "23 3,15,21 * * *" # 0h23, 12h23 e 18h23
   workflow_dispatch:
 
 # Cada tarefa recebe só a permissão de que precisa.
@@ -22,7 +23,7 @@ concurrency:
 env:
   # Impressão digital de tudo o que está no repositório, menos os dados e as fotos das vaquinhas e este arquivo.
   # Se alguém mudar uma linha do programa por outro caminho, nada é publicado.
-  PROGRAMA: "f62a8c9ae9a42c9aeb3fb9c2d9a9ee28071b9fd806971b88ae1e31e04556c9bb"
+  PROGRAMA: "b5d7f75c9e23851e162b1ea73ba1ec7be2807fa2cac11560dc0c4992b8e6b2a0"
   DADOS: '^100644 blob [0-9a-f]{40}\t(dados/campanhas\.json|img/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+\.(?i:jpe?g|png|webp)|\.github/workflows/publicar\.yml)$'
 
 jobs:
@@ -120,3 +121,18 @@ jobs:
       - run: python3 ferramentas/no_github.py vigiar
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PROVAR_PIX: ${{ github.event.schedule == '23 9 * * *' }}
+
+  # O GitHub desliga as conferências de um repositório que passa 60 dias sem mudanças. Este aviso diário evita isso.
+  continuar:
+    name: Manter as conferências ligadas
+    if: github.event.schedule == '23 9 * * *'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # aqui não roda nada do repositório, só o comando abaixo
+    steps:
+      - run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/publicar.yml/enable"
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
