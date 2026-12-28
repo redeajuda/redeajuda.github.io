@@ -32,6 +32,31 @@
   },
   "campanhas": [
     {
+      "id": "ajude-luisinho",
+      "status": "aberta",
+      "titulo": "Ajude Luisinho",
+      "resumo": "Luisinho precisa de um rémedio",
+      "categoria": "Saúde",
+      "capa": "img/ajude-luisinho/capa-b4d6ceb2b3.jpg",
+      "capa_descricao": "",
+      "beneficiario": "Luisinho",
+      "criada_em": "2026-12-28",
+      "meta": 20000,
+      "arrecadado": 879.93,
+      "doacoes": 5,
+      "atualizado_em": "2026-12-28",
+      "historia": [
+        "Luisinho precisa do medicamento Dupixent todos os meses para controlar sua condição.O remédio é caro e a família não consegue comprar sozinha. Por isso, a mãe pede ajuda: se duas mil pessoas doarem apenas dez reais cada, eles conseguem comprar a medicação do mês e manter o tratamento contínuo do filho."
+      ],
+      "uso_do_dinheiro": [],
+      "mercadopago": {
+        "ligado": true,
+        "valor": 0,
+        "doacoes": 0,
+        "em": "2026-12-28"
+      }
+    },
+    {
       "id": "ajude-geisivania",
       "status": "aberta",
       "titulo": "Ajude Geisivania",
