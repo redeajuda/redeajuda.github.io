@@ -80,6 +80,8 @@ PERMISSOES = ("accelerometer=(), autoplay=(), camera=(), display-capture=(), enc
 DOMINIO_DE_EXEMPLO = "@example.com"
 # O servidor do PIX automático (servidor/pagamentos.js) mora na Cloudflare de quem recebe, neste tipo de endereço.
 SERVIDOR = re.compile(r"https://[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.workers\.dev")
+SELO_PIX = re.compile(r"[0-9a-f]{32}")
+SELOS_MAX = 5
 ID_MAX = 51           # o id entra no nome que a doação leva no Mercado Pago, que tem limite
 MINIMO_PADRAO = 20
 VALORES_PADRAO = [20, 30, 50, 100, 150, 200]
@@ -326,6 +328,13 @@ def servidor(site):
     return ((site.get("pagamentos") or {}).get("servidor") or "").strip().rstrip("/")
 
 
+def selos_pix(site):
+    """As chaves PIX que podem receber pelo PIX automático, conferidas no teste do painel. Cada selo é a impressão digital
+    de uma chave (seloDoCodigo, no assets/site.js). O site não mostra PIX para nenhuma outra, nem que o servidor de
+    pagamentos seja invadido. Lista vazia: o destino não está travado."""
+    return list((site.get("pagamentos") or {}).get("selos_pix") or [])
+
+
 def formas_do_site(site, campanhas):
     """Para os textos que falam do site inteiro: "auto" (PIX automático), "pix" (chave comum) ou os dois. Sem
     vaquinha aberta, vale o que as próximas vão usar."""
@@ -505,7 +514,8 @@ def pagina(*, site, titulo, descricao, prefixo, corpo, url="", imagem="", imagem
         og.append(f'<meta name="endereco-oficial" content="{e(oficial)}">')
     if com_servidor:
         # O site.js pede a ele o PIX de cada doação e o total do momento.
-        og.append(f'<meta name="servidor-de-pagamentos" content="{e(servidor(site))}">')
+        travado = f' data-selos-pix="{e(" ".join(selos_pix(site)))}"' if selos_pix(site) else ""
+        og.append(f'<meta name="servidor-de-pagamentos" content="{e(servidor(site))}"{travado}>')
     if not indexar:
         og.append('<meta name="robots" content="noindex">')
     og_html = "\n".join(og)
@@ -1954,7 +1964,7 @@ FORMATO_SITE = {
              "meta_pixel meta_verificacao imagem_compartilhar",
     "número": "doacao_minima", "números": "valores_sugeridos", "sim ou não": "hsts_preload", "bloco": "pagamentos",
 }
-FORMATO_PAGAMENTOS = {"texto": "servidor conta titular"}
+FORMATO_PAGAMENTOS = {"texto": "servidor conta titular", "textos": "selos_pix"}
 FORMATO_CAMPANHA = {
     "texto": "id status titulo resumo categoria capa capa_descricao beneficiario",
     "data": "criada_em atualizado_em", "número": "meta arrecadado", "inteiro": "doacoes", "textos": "historia",
@@ -2105,9 +2115,10 @@ def conferir_enderecos(site, campanhas):
 
 
 def conferir_pagamentos(site):
-    """O servidor do PIX automático: onde ele está, em qual conta do Mercado Pago recebe e o nome que o banco mostra."""
+    """O servidor do PIX automático: onde ele está, em qual conta do Mercado Pago recebe, o nome que o banco mostra e as
+    chaves PIX em que o destino está travado."""
     p = site.get("pagamentos") or {}
-    if not any((v or "").strip() for v in p.values()):
+    if not any((p.get(campo) or "").strip() for campo in ("servidor", "conta", "titular")):
         site.pop("pagamentos", None)
         return
     for campo in ("conta", "titular"):
@@ -2120,6 +2131,12 @@ def conferir_pagamentos(site):
         erros.append("'site.pagamentos.conta' deve ter só o número da conta do Mercado Pago, que o servidor mostra.")
     if not chaves_pix.nome_no_codigo(p["titular"], 25):
         erros.append("'site.pagamentos.titular' precisa do nome que o app do banco mostra para quem doa.")
+    if len(selos_pix(site)) > SELOS_MAX or not all(SELO_PIX.fullmatch(selo) for selo in selos_pix(site)):
+        erros.append("'site.pagamentos.selos_pix' só pode ter os selos que o painel grava no teste do PIX automático. "
+                     "Refaça o teste no painel.")
+    if not selos_pix(site):
+        avisos.append("O destino do PIX automático não está travado. No painel, em PIX automático, refaça o teste de "
+                      "R$ 1,00: depois dele o site só mostra PIX que vá para a chave conferida.")
 
 
 def conferir_doacao(c, cid, site):
@@ -2280,8 +2297,9 @@ def chaves_publicadas(site, campanhas):
         if tem_chave(c):
             destino.update(chave=c["pix"]["chave"], titular=c["pix"]["titular"].strip())
         if automatica(c):
-            p = site["pagamentos"]
-            destino.update(automatico=f"conta {p['conta']} do Mercado Pago, em {p['servidor']}", automatico_titular=p["titular"])
+            p, travado = site["pagamentos"], ", ".join(selos_pix(site))
+            destino.update(automatico=f"conta {p['conta']} do Mercado Pago, em {p['servidor']}" + f", só com o selo {travado}" * bool(travado),
+                           automatico_titular=p["titular"])
     return publicadas
 
 
