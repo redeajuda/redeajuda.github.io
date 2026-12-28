@@ -30,5 +30,31 @@
       ]
     }
   },
-  "campanhas": []
+  "campanhas": [
+    {
+      "id": "ajude-geisivania",
+      "status": "aberta",
+      "titulo": "Ajude Geisivania",
+      "resumo": "Após ficar sem andar por motivos de uma cirurgia, Geisivania necessita de um guincho para ajudar em seu cotidiano",
+      "categoria": "Saúde",
+      "capa": "img/ajude-geisivania/capa-22b9176cd6.jpg",
+      "capa_descricao": "",
+      "beneficiario": "Geisivania",
+      "criada_em": "2026-12-28",
+      "meta": 3700,
+      "arrecadado": 1993,
+      "doacoes": 47,
+      "atualizado_em": "2026-12-28",
+      "historia": [
+        "Após uma cirurgia em setembro de 2021, Geisivania ficou tetraplégica e surda.Ela havia sido internada em agosto daquele ano com fortes dores de estômago. Os médicos identificaram cálculo na vesícula e marcaram a cirurgia para retirada da pedra. Desvânia conta que entrou na sala de cirurgia e, quando acordou, já não sentia as pernas nem os braços e tinha perdido completamente a audição. Desde então, ela vive acamada e depende integralmente da mãe, Valdeci. A mãe relata o sofrimento diário: Geisivania grita de dor durante a noite, o que impede Valdeci de dormir; em alguns meses o dinheiro só dá para comprar medicação e falta comida em casa; e ela já passou por humilhações, como ser impedida de comprar no mercado porque os comerciantes temem que não consiga pagar. As duas pedem ajuda para comprar um guincho (elevador de transferência), para que Valdeci consiga movimentar a filha da cama para a cadeira de rodas com mais segurança e menos esforço. Elas solicitam qualquer valor e orientam que as doações sejam feitas pelo Instituto Movido pelo Amor, onde o Pix da campanha está disponível."
+      ],
+      "uso_do_dinheiro": [],
+      "mercadopago": {
+        "ligado": true,
+        "valor": 0,
+        "doacoes": 0,
+        "em": "2026-12-28"
+      }
+    }
+  ]
 }
