@@ -3,7 +3,7 @@
    Não existe servidor nem cadastro. Cada mudança vira uma gravação no repositório do site no GitHub, feita com
    uma chave que só mexe nele. A chave fica neste aparelho, embaralhada com a senha do painel, e só é aberta na
    memória, enquanto o painel está destrancado. Quem confere e publica é o GitHub (ferramentas/no_github.py): o
-   que pode desviar dinheiro (chave PIX, conta da InfinitePay, foto, contato) só vai ao ar depois de confirmado na
+   que pode desviar dinheiro (chave PIX, conta do PIX automático, foto, contato) só vai ao ar depois de confirmado na
    conta do GitHub, e essa confirmação a chave guardada aqui não consegue dar.
 
    Vale a mesma regra do site.js: nada de innerHTML. Todo elemento nasce em h(), e texto é sempre só texto. */
@@ -16,9 +16,10 @@
   const topo = document.getElementById('pn-acoes');
   const { nome: NOME, repositorio: REPO, oficial: OFICIAL, perfilExemplo: PERFIL_DE_EXEMPLO } = tela.dataset;
   const [CONTA, NOME_DO_REPO = ''] = REPO.split('/');
-  // A demonstração neste computador (ferramentas/painel_local.py) troca estes dois endereços.
+  // A demonstração neste computador (ferramentas/painel_local.py) troca estes três endereços.
   const API = tela.dataset.api || 'https://api.github.com';
   const GITHUB = tela.dataset.github || 'https://github.com';
+  const PAGAMENTOS = tela.dataset.pagamentos || '';      // vazio: o servidor que está nos dados do site
   const VERSAO_DA_API = '2026-03-10';
   const RAMO = 'main';
   const DADOS = 'dados/campanhas.json';
@@ -32,7 +33,8 @@
   const CATEGORIAS = ['Saúde', 'Moradia', 'Alimentação', 'Educação', 'Animais', 'Emergência', 'Família'];
   const NOVA = '(nova)';
 
-  const estado = { chave: '', login: '', autor: null, criada: '', base: null, anterior: '', enviadoEm: 0, ultima: null, toque: 0 };
+  const estado = { chave: '', login: '', autor: null, criada: '', base: null, anterior: '', enviadoEm: 0, ultima: null, toque: 0,
+    totais: {}, totaisEm: 0 };       // o que o PIX automático somou em cada vaquinha, e quando o servidor respondeu
   const fotosDaqui = new Map();      // caminho -> endereço de uma foto mandada agora, que o site ainda não tem
   let paraLigar = [], limpezas = []; // o que começa quando a tela aparece e o que para quando ela sai
   let vezDaTela = 0;
@@ -188,12 +190,10 @@
     return { erro: 'Isto não é CPF, CNPJ, telefone (+55…), e-mail nem chave aleatória.' };
   }
 
-  // Igual a ferramentas/infinitepay.py. Devolve { tag }, sem o $ da frente, ou { erro }.
-  function conferirTag(bruta) {
-    const texto = String(bruta || '').trim();
-    const achada = /^\$?([a-z0-9_][a-z0-9._-]{1,59})$/i.exec(texto);
-    if (achada) return { tag: achada[1] };
-    return { erro: texto ? 'Isto não é uma InfiniteTag. Ela começa com $ e não tem espaço nem acento.' : 'Digite a InfiniteTag da conta.' };
+  // O endereço que a Cloudflare dá ao servidor de pagamentos (a mesma regra está no gerar.py), ou '' se não for um.
+  function lerServidor(texto) {
+    const achado = /^(?:https?:\/\/)?([a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.workers\.dev)(?:[/?#]|$)/i.exec(limpo(texto));
+    return achado ? 'https://' + achado[1].toLowerCase() : '';
   }
 
   function idDoTitulo(titulo, usados) {
@@ -234,11 +234,20 @@
   const ehExemplo = (c) => c.exemplo === true;
   const aberta = (c) => (c.status || 'aberta') === 'aberta';
   const semBarra = (caminho) => String(caminho || '').replace(/^\/+/, '');
-  // Para onde vai o dinheiro de uma vaquinha: [conta, de quem é]. Só o que está preenchido certo.
-  const destinos = (c) => [
+  const automatica = (c) => !!c.mercadopago && c.mercadopago.ligado === true;
+  // O servidor do PIX automático, a conta em que ele recebe e o nome que o banco mostra. null se ainda não foi ligado.
+  const ligacao = (site) => (site.pagamentos && lerServidor(site.pagamentos.servidor) ? site.pagamentos : null);
+  // Para onde vai o dinheiro de uma vaquinha: [conta, de quem é]. Só o que está preenchido certo. Quando há dois, o segundo
+  // é a reserva.
+  const destinos = (c, site) => [
+    automatica(c) && ligacao(site) && [`Mercado Pago, conta nº ${site.pagamentos.conta}`, site.pagamentos.titular],
     c.pix && !conferirChave(c.pix.chave).erro && [c.pix.chave, c.pix.titular],
-    c.infinitepay && !conferirTag(c.infinitepay.tag).erro && [`InfinitePay $${c.infinitepay.tag}`, c.infinitepay.titular],
   ].filter(Boolean);
+  // Liga, desliga ou muda a frase do PIX automático sem perder o que ele já somou.
+  function mudarAutomatico(c, novo) {
+    const { valor, doacoes, em } = c.mercadopago || {};
+    c.mercadopago = { ligado: false, ...novo, ...(valor > 0 && { valor, doacoes, em }) };
+  }
   function fotosUsadas(dados) {
     const usadas = [dados.site.imagem_compartilhar];
     for (const c of dados.campanhas) usadas.push(c.capa, c.anuncio && c.anuncio.foto);
@@ -258,7 +267,7 @@
   // As frases da vaquinha que falam de contato, link ou pagamento.
   function trechosSensiveis(c) {
     const textos = [c.titulo, c.resumo, c.beneficiario, c.categoria, c.capa_descricao, ...(c.historia || []), ...(c.uso_do_dinheiro || []).map((i) => i.item),
-      c.pix && c.pix.relacao, c.anuncio && c.anuncio.frase];
+      c.pix && c.pix.relacao, c.mercadopago && c.mercadopago.relacao, c.anuncio && c.anuncio.frase];
     const juntos = textos.filter(Boolean).join('\n').replace(/\n+(?=[^\p{L}\n]{0,3}\d)/gu, ' ');
     return juntos.replace(/([.!?…;])\s+(?!\d)/g, '$1\n').split('\n').map(limpo).filter((f) => SENSIVEL.test(semDisfarce(f)));
   }
@@ -267,17 +276,18 @@
     const motivos = new Set();
     const velhas = new Map(antes.campanhas.map((c) => [c.id, c]));
     const pix = (c) => JSON.stringify(['chave', 'titular', 'cidade'].map((k) => limpo(c.pix && c.pix[k])));
-    const conta = (c) => JSON.stringify(['tag', 'titular'].map((k) => limpo(c.infinitepay && c.infinitepay[k])));
+    const conta = (site) => JSON.stringify(['servidor', 'conta', 'titular'].map((k) => limpo(site.pagamentos && site.pagamentos[k])));
     for (const c of depois.campanhas) {
       const velha = velhas.get(c.id);
       if (!velha || ehExemplo(velha) !== ehExemplo(c)) { motivos.add('é uma vaquinha nova'); continue; }
       if (pix(velha) !== pix(c)) motivos.add('muda a chave PIX');
-      if (conta(velha) !== conta(c)) motivos.add('muda a conta da InfinitePay');
+      if (automatica(velha) !== automatica(c)) motivos.add(automatica(c) ? 'liga o PIX automático' : 'desliga o PIX automático');
       if (semBarra(velha.capa) !== semBarra(c.capa)) motivos.add('muda a foto');
       const conhecidos = new Set(trechosSensiveis(velha).map((f) => f.toLowerCase()));
       if (trechosSensiveis(c).some((f) => !conhecidos.has(f.toLowerCase()))) motivos.add('tem contato ou pagamento no texto');
     }
-    const campos = Object.keys({ ...antes.site, ...depois.site });
+    if (conta(antes.site) !== conta(depois.site)) motivos.add('muda a conta do PIX automático');
+    const campos = Object.keys({ ...antes.site, ...depois.site }).filter((k) => k !== 'pagamentos');
     if (campos.some((k) => JSON.stringify(antes.site[k] || '') !== JSON.stringify(depois.site[k] || ''))) motivos.add('muda os dados do site');
     return [...motivos];
   }
@@ -413,6 +423,40 @@
     return estado.base;
   }
 
+  // ---- servidor de pagamentos (servidor/pagamentos.js): é ele que faz e confere o PIX automático
+
+  const noServidor = (endereco, caminho, dados) => V.pedirAoServidor(PAGAMENTOS || endereco, caminho, dados);
+
+  // Pergunta quanto o PIX automático somou. Não espera muito: sem resposta, continua valendo o que já se sabia.
+  async function buscarTotais(site) {
+    const p = ligacao(site);
+    const r = p && await Promise.race([noServidor(lerServidor(p.servidor), '/totais').catch(() => null), dormir(6000)]);
+    if (!r || !r.totais || typeof r.totais !== 'object') return false;
+    const serve = ([, par]) => Array.isArray(par) && par.length === 2 && par.every((n) => Number.isSafeInteger(n) && n >= 0);
+    Object.assign(estado, { totais: Object.fromEntries(Object.entries(r.totais).filter(serve)), totaisEm: Date.now() });
+    return true;
+  }
+
+  // [centavos, doações] que o PIX automático somou: do servidor ou, sem ele, da última publicação.
+  function somado(c, totais = estado.totais) {
+    if (!c.mercadopago) return [0, 0];
+    return totais[c.id] || [Math.round((Number(c.mercadopago.valor) || 0) * 100), Number(c.mercadopago.doacoes) || 0];
+  }
+  const arrecadado = (c) => centavos((Number(c.arrecadado) || 0) + somado(c)[0] / 100);
+  const quantasDoacoes = (c) => (Number(c.doacoes) || 0) + somado(c)[1];
+
+  // Leva o total de agora junto com qualquer mudança. É ele que a página mostra enquanto o servidor não responde.
+  async function anotarTotais(dados) {
+    const quais = dados.campanhas.filter((c) => c.mercadopago);
+    if (!quais.length || !await buscarTotais(dados.site)) return;
+    for (const c of quais) {
+      const [soma, doacoes] = somado(c);
+      Object.assign(c.mercadopago, { valor: soma / 100, doacoes, em: diaIso(new Date()) });
+    }
+  }
+
+  const emTexto = (dados) => JSON.stringify(dados, null, 2) + '\n';
+
   // Grava uma versão nova. aplicar(dados) muda os dados; fotos = [{ caminho, b64 } ou { caminho, sha }].
   async function enviar({ mensagem, aplicar, fotos = [], igual = false, andamento = () => {} }) {
     for (let vez = 1; ; vez++) {
@@ -420,7 +464,11 @@
       const base = await carregar();
       const dados = JSON.parse(base.texto);
       if (aplicar) aplicar(dados);
-      const texto = aplicar ? JSON.stringify(dados, null, 2) + '\n' : base.texto;
+      let texto = aplicar ? emTexto(dados) : base.texto;
+      if (texto !== base.texto) {
+        await anotarTotais(dados);
+        texto = emTexto(dados);
+      }
       const itens = [];
       const arquivos = new Map(base.arquivos);
       for (const foto of fotos) {
@@ -518,6 +566,8 @@
     return h('a.botao', { class: classe, href, target: '_blank', rel: 'noopener', ...props }, h('span', null, rotulo), icone(figura));
   }
   const caixaIcone = (nome, classe) => h('span.icone-caixa', { class: classe }, icone(nome));
+  const passo = (n, nome, ...conteudo) => h('li.pn-passo', null, h('span.pn-passo-numero', { 'aria-hidden': 'true' }, String(n)),
+    h('div.pn-passo-corpo', null, h('h2', null, nome), conteudo));
   const girando = () => h('span.pn-gira', { 'aria-hidden': 'true' });
   const titulo = (texto) => h('h1', { tabindex: '-1' }, texto);
 
@@ -651,7 +701,7 @@
     alvo.focus({ preventScroll: true });
   }
 
-  const porcento = (c) => (c.meta > 0 ? Math.max(0, (Number(c.arrecadado) || 0) / c.meta * 100) : 0);
+  const porcento = (c) => (c.meta > 0 ? Math.max(0, arrecadado(c) / c.meta * 100) : 0);
   const textoPorcento = (p) => `${numero(p, 1).replace(/,0$/, '')}%`;
   function barra(p, grande) {
     const largura = p <= 0 ? 0 : Math.min(100, Math.max(1, Math.round(p)));
@@ -751,8 +801,6 @@
     const chave = campo('Chave do GitHub', { placeholder: 'github_pat_…', spellcheck: 'false', autocapitalize: 'off', dica: 'Cole aqui o código que você copiou.' });
     const senha = campo('Senha do painel', { type: 'password', autocomplete: 'new-password', dica: 'Pelo menos 8 letras ou números. Três palavras que só você sabe funcionam bem.' });
     const repetir = campo('Repita a senha', { type: 'password', autocomplete: 'new-password' });
-    const passo = (n, nome, ...conteudo) => h('li.pn-passo', null, h('span.pn-passo-numero', { 'aria-hidden': 'true' }, String(n)),
-      h('div.pn-passo-corpo', null, h('h2', null, nome), conteudo));
     const segundo = passo(2, 'Cole a chave aqui', h('form', { novalidate: true, onsubmit: conferir }, chave.el,
       h('div.pn-botoes', null, botao('Conferir a chave', { type: 'submit', classe: 'botao-cheio' }))));
     const terceiro = passo(3, 'Crie a senha do painel',
@@ -877,7 +925,21 @@
     const soExemplos = todas.length > 0 && todas.every(ehExemplo);
     const rascunho = lerRascunhos()[NOVA];
     const dias = diasDaChave();
-    const lista = (nome, itens) => itens.length > 0 && h('section', null, h('h2.pn-secao', null, nome), h('div.pn-vaqs', null, itens.map((c) => cartao(c, base))));
+    const ligado = ligacao(base.dados.site);
+    const numeros = [];       // o que redesenhar em cada cartão quando o total muda
+    const lista = (nome, itens) => itens.length > 0 && h('section', null, h('h2.pn-secao', null, nome), h('div.pn-vaqs', null, itens.map((c) => cartao(c, base, numeros))));
+    if (ligado && todas.some((c) => c.mercadopago)) {
+      paraLigar.push(() => {
+        const atualizar = async () => {
+          if (document.hidden) return;
+          await buscarTotais(base.dados.site);
+          numeros.forEach((f) => f());
+        };
+        const relogio = setInterval(atualizar, 30000);
+        limpezas.push(() => clearInterval(relogio));
+        atualizar();
+      });
+    }
 
     return [
       h('div.pn-cabeca', null, titulo('Suas vaquinhas'), h('a.botao.botao-cheio', { href: '#nova' }, icone('mais'), h('span', null, 'Nova vaquinha'))),
@@ -895,10 +957,14 @@
               botao('Jogar fora', { classe: 'botao-fantasma botao-pequeno', onclick: async () => {
                 if (await perguntar('Jogar fora o rascunho?', 'O que você escreveu nesta vaquinha se perde.', { sim: 'Jogar fora', perigo: true })) { apagarRascunho(NOVA); rotear(); }
               } })))),
+          !ligado && h('div.pn-nota', null, icone('qr'), h('div', null,
+            h('p', null, frase('**O PIX automático ainda não está ligado.** Com ele, o site confirma cada doação e soma sozinho.')),
+            h('a.botao.botao-fantasma.botao-pequeno', { href: '#pix-automatico' }, h('span', null, 'Ligar o PIX automático')))),
           soExemplos && h('div.pn-nota', null, icone('info'), h('p', null, frase('Estas são só **exemplos**, para você ver como fica. Elas não recebem dinheiro e saem sozinhas quando você publicar a primeira vaquinha de verdade.'))),
           !todas.length && h('div.vazio-cartao', null, caixaIcone('coracao'), h('p', null, frase('**Nenhuma vaquinha ainda.** Toque em Nova vaquinha para começar.'))),
           lista('Abertas', abertas), lista('Encerradas', encerradas)),
         h('nav.pn-atalhos', { 'aria-label': 'Mais' },
+          atalho('pix-automatico', 'qr', 'PIX automático', ligado ? `Ligado na conta de ${ligado.titular}` : 'Ainda não está ligado'),
           atalho('site', 'ajustes', 'Dados do site', 'Nome, frase de abertura e contatos'),
           atalho('historico', 'historico', 'Histórico', 'Veja o que mudou e volte atrás'),
           atalho('ajuda', 'ajuda', 'Ajuda', 'Dúvidas, celular perdido e golpes'),
@@ -907,19 +973,27 @@
 
   const atalho = (rota, figura, nome, texto) => h('a.pn-atalho', { href: '#' + rota }, caixaIcone(figura), h('span', null, h('strong', null, nome), h('small', null, texto)));
 
-  function cartao(c, base) {
-    const exemplo = ehExemplo(c);
-    const p = porcento(c);
+  function cartao(c, base, numeros) {
+    const exemplo = ehExemplo(c), vivo = automatica(c) && aberta(c);
+    const lugar = h('div');
+    const mostrarNumeros = () => {
+      const p = porcento(c), aMao = Number(c.arrecadado) || 0, em = (c.mercadopago && c.mercadopago.em) || '';
+      const quando = vivo && Date.now() - estado.totaisEm < 60000 ? 'Total de agora' : `Total de ${dataBr(em > (c.atualizado_em || '') ? em : c.atualizado_em)}`;
+      trocar(lugar, barra(p),
+        h('p.pn-vaq-valor', null, h('strong', null, reais(arrecadado(c))), ` de ${reais(Number(c.meta) || 0)}`),
+        h('p.pn-vaq-nota', null, `${textoPorcento(p)} da meta · ${plural(quantasDoacoes(c), 'doação', 'doações')}`, h('br'),
+          quando, vivo && aMao > 0 && ` · ${reais(aMao)} somados à mão`));
+    };
+    mostrarNumeros();
+    numeros.push(mostrarNumeros);
     return h('article.pn-vaq', null,
       h('div.pn-vaq-foto', null, foto(c.capa, base)),
       h('div.pn-vaq-corpo', null,
         h('h3', null, c.titulo),
         exemplo && h('span.selo.selo-exemplo', null, 'Exemplo'),
-        barra(p),
-        h('p.pn-vaq-valor', null, h('strong', null, reais(Number(c.arrecadado) || 0)), ` de ${reais(Number(c.meta) || 0)}`),
-        h('p.pn-vaq-nota', null, `${textoPorcento(p)} da meta · ${plural(Number(c.doacoes) || 0, 'doação', 'doações')}`, h('br'), `Conferido em ${dataBr(c.atualizado_em)}`)),
+        lugar),
       !exemplo && h('div.pn-vaq-acoes', null,
-        aberta(c) && botao('Atualizar valor', { classe: 'botao-cheio botao-pequeno', onclick: () => atualizarValor(c) }),
+        aberta(c) && !vivo && botao('Atualizar valor', { classe: 'botao-cheio botao-pequeno', onclick: () => atualizarValor(c) }),
         h('a.botao.botao-fantasma.botao-pequeno', { href: `#editar/${c.id}` }, icone('lapis'), h('span', null, 'Editar')),
         h('button.botao.botao-fantasma.botao-pequeno.pn-mais', { type: 'button', 'aria-label': `Mais opções de ${c.titulo}`, onclick: () => maisOpcoes(c, base) }, icone('opcoes'))));
   }
@@ -937,8 +1011,10 @@
     return c;
   };
 
+  // Digita o que está no extrato. Com o PIX automático ligado, serve só para o que chegou de outro jeito.
   function atualizarValor(c) {
     const hoje = diaIso(new Date());
+    const vivo = automatica(c), [soma1, vezes1] = somado(c);
     let somar = true;
     const valor = campo('', { dinheiro: true, placeholder: '0,00' });
     const doacoes = campo('', { inputmode: 'numeric', placeholder: '0', max: 7 });
@@ -948,13 +1024,14 @@
     const conta1 = Number(c.arrecadado) || 0, conta2 = Number(c.doacoes) || 0;
     const quantas = () => parseInt(doacoes.entrada.value.replace(/\D/g, ''), 10) || 0;
     const novo = () => (somar ? [centavos(conta1 + valor.numero), conta2 + quantas()] : [valor.numero, quantas()]);
+    const noSite = (total, n) => [h('strong', null, reais(centavos(total + soma1 / 100))), ` em ${plural(n + vezes1, 'doação', 'doações')}${soma1 ? ', contando o PIX automático' : ''}.`];
     function atualizar() {
-      valor.el.querySelector('label span').textContent = somar ? 'Quanto entrou' : 'Total arrecadado até agora';
-      doacoes.el.querySelector('label span').textContent = somar ? 'Quantas doações entraram' : 'Total de doações até agora';
+      valor.el.querySelector('label span').textContent = somar ? 'Quanto entrou' : soma1 || vivo ? 'Total somado à mão até agora' : 'Total arrecadado até agora';
+      doacoes.el.querySelector('label span').textContent = somar ? 'Quantas doações entraram' : soma1 || vivo ? 'Quantas doações à mão' : 'Total de doações até agora';
       const [total, n] = novo();
       const digitou = limpo(valor.entrada.value) || limpo(doacoes.entrada.value);
-      trocar(resultado, digitou ? [icone('seguir'), h('span', null, 'Vai ficar ', h('strong', null, reais(total)), ` em ${plural(n, 'doação', 'doações')}.`,
-        total < conta1 && ' É menos do que está no site agora: confira antes.')] : [icone('info'), h('span', null, `Agora o site mostra ${reais(conta1)} em ${plural(conta2, 'doação', 'doações')}.`)]);
+      trocar(resultado, digitou ? [icone('seguir'), h('span', null, 'O site vai mostrar ', noSite(total, n),
+        total < conta1 && ' É menos do que está no site agora: confira antes.')] : [icone('info'), h('span', null, 'Agora o site mostra ', noSite(conta1, conta2))]);
     }
     const modo = (texto, vale) => h('label.pn-aba', null, h('input', { type: 'radio', name: 'pn-modo', checked: somar === vale, onchange: () => {
       somar = vale;
@@ -966,7 +1043,7 @@
     [valor, doacoes].forEach((x) => x.entrada.addEventListener('input', atualizar));
     atualizar();
 
-    janela('Atualizar valor', (fechar) => h('form', { novalidate: true, onsubmit: async (ev) => {
+    janela(vivo ? 'Somar doação à mão' : 'Atualizar valor', (fechar) => h('form', { novalidate: true, onsubmit: async (ev) => {
       ev.preventDefault();
       if (!limpo(valor.entrada.value)) { valor.errar('Digite o valor que está no extrato.'); valor.entrada.focus(); return; }
       if (somar && !valor.numero) { valor.errar('O valor precisa ser maior que zero.'); valor.entrada.focus(); return; }
@@ -986,7 +1063,8 @@
     h('p.dialogo-campanha', null, c.titulo),
     h('div.pn-abas', { role: 'radiogroup', 'aria-label': 'Como você quer digitar' }, modo('Somar novas', true), modo('Digitar o total', false)),
     h('div.pn-par', null, valor.el, doacoes.el), dia.el, resultado,
-    h('p.dica', null, 'Use sempre o que está no extrato da conta: é esse valor que as pessoas vão ver.'),
+    h('p.dica', null, vivo ? 'Só o que chegou de outro jeito, como pela chave PIX de reserva. O PIX automático já soma sozinho.'
+      : 'Use sempre o que está no extrato da conta: é esse valor que as pessoas vão ver.'),
     h('div.pn-botoes', null, botao('Publicar o valor', { type: 'submit', classe: 'botao-cheio botao-grande' }))));
   }
 
@@ -997,6 +1075,7 @@
       opcao('abrir', 'Ver no site', { href: `../c/${c.id}/` }),
       opcao('link', 'Copiar o link', { onclick: () => V.copiar(linkDaVaquinha(c.id), null, 'Link copiado!') }),
       opcao('whatsapp', 'Mandar no WhatsApp', { href: linkDoWhatsapp(c) }),
+      aberta(c) && automatica(c) && opcao('mais', 'Somar doação à mão', { onclick: () => fechar('somar') }),
       aberta(c) && c !== primeira && opcao('estrela', 'Colocar em destaque', { onclick: () => fechar('destaque') }),
       aberta(c) ? opcao('check', 'Encerrar a vaquinha', { onclick: () => fechar('encerrar') }) : opcao('coracao', 'Abrir de novo', { onclick: () => fechar('reabrir') }),
       opcao('lixeira', 'Apagar', { class: 'pn-opcao-perigo', onclick: () => fechar('apagar') })));
@@ -1005,15 +1084,17 @@
       mostrar(carregando('Gravando…'));
       try { depoisDeEnviar(await enviar({ mensagem: `${mensagem}: ${c.titulo}`, aplicar }), { id: c.id, titulo: c.titulo, texto }); } catch (erro) { rotear(); mostrarFalha(erro); }
     };
-    if (escolha === 'destaque') {
+    if (escolha === 'somar') {
+      atualizarValor(c);
+    } else if (escolha === 'destaque') {
       mudar('Vaquinha em destaque', 'Vaquinha em destaque', (dados) => { const x = achar(dados, c.id); dados.campanhas = [x, ...dados.campanhas.filter((y) => y !== x)]; });
     } else if (escolha === 'encerrar') {
       if (await perguntar('Encerrar a vaquinha?', ['O botão de doar sai da página. Ela continua no ar como **Concluída**, mostrando quanto foi arrecadado.',
-        `O valor final vai ficar **${reais(Number(c.arrecadado) || 0)}**. Se ainda falta somar alguma doação, atualize o valor antes.`], { sim: 'Encerrar' })) {
+        `O valor final vai ficar **${reais(arrecadado(c))}**. ${automatica(c) ? 'Quem já gerou o PIX ainda pode pagar por até 24 horas.' : 'Se ainda falta somar alguma doação, atualize o valor antes.'}`], { sim: 'Encerrar' })) {
         mudar('Vaquinha encerrada', 'Vaquinha encerrada', (dados) => { achar(dados, c.id).status = 'encerrada'; });
       }
     } else if (escolha === 'reabrir') {
-      const contas = destinos(c);
+      const contas = destinos(c, base.dados.site);
       if (!contas.length) { location.hash = `editar/${c.id}`; V.avisar('Diga como as pessoas vão doar antes de abrir de novo.'); return; }
       if (await perguntar('Abrir de novo?', ['As pessoas vão poder doar outra vez. O dinheiro vai para:', ...contas.map(([onde, quem]) => h('code.pn-chave', null, `${onde} · ${quem}`))], { sim: 'Abrir de novo' })) {
         mudar('Vaquinha aberta de novo', 'Vaquinha aberta de novo', (dados) => { achar(dados, c.id).status = 'aberta'; });
@@ -1285,10 +1366,10 @@
     guardar(RASCUNHOS, Object.keys(todos).length ? todos : null);
   }
 
-  const CAMPOS_DO_FORMULARIO = ['titulo', 'beneficiario', 'resumo', 'categoria', 'capa', 'capa_descricao', 'historia', 'meta', 'uso_do_dinheiro', 'pix', 'infinitepay'];
+  const CAMPOS_DO_FORMULARIO = ['titulo', 'beneficiario', 'resumo', 'categoria', 'capa', 'capa_descricao', 'historia', 'meta', 'uso_do_dinheiro', 'mercadopago', 'pix'];
   const NOMES_DOS_CAMPOS = { titulo: 'Título', beneficiario: 'Para quem é', resumo: 'Resumo', categoria: 'Tipo', capa: 'Foto', capa_descricao: 'Descrição da foto',
-    historia: 'História', meta: 'Meta', uso_do_dinheiro: 'Uso do dinheiro', pix: 'PIX', infinitepay: 'InfinitePay' };
-  const PARTES = { pix: ['chave', 'titular', 'cidade', 'relacao'], infinitepay: ['tag', 'titular'] };
+    historia: 'História', meta: 'Meta', uso_do_dinheiro: 'Uso do dinheiro', mercadopago: 'PIX automático', pix: 'Chave PIX' };
+  const PARTES = { mercadopago: ['ligado', 'relacao'], pix: ['chave', 'titular', 'cidade', 'relacao'] };
   // O campo como texto, para comparar: vazio e ausente são a mesma coisa.
   function comoTexto(k, v) {
     if (PARTES[k]) return JSON.stringify(PARTES[k].map((x) => limpo(v && v[x])));
@@ -1304,7 +1385,7 @@
     const v = rascunho ? rascunho.campos : original ? {
       titulo: original.titulo, beneficiario: original.beneficiario, resumo: original.resumo, categoria: original.categoria,
       descricao: original.capa_descricao, historia: (original.historia || []).join('\n\n'), meta: original.meta ? numero(Number(original.meta)) : '',
-      itens: (original.uso_do_dinheiro || []).map((i) => [i.item, i.valor ? numero(Number(i.valor)) : '']), pix: { ...original.pix }, infinitepay: { ...original.infinitepay },
+      itens: (original.uso_do_dinheiro || []).map((i) => [i.item, i.valor ? numero(Number(i.valor)) : '']), pix: { ...original.pix }, mercadopago: { ...original.mercadopago },
     } : {};
 
     // ---- o básico
@@ -1365,7 +1446,7 @@
       t.doacoes = campo('Em quantas doações', { valor: v.doacoes, opcional: true, inputmode: 'numeric', max: 7, placeholder: '0' });
     }
 
-    // ---- PIX e InfinitePay
+    // ---- como as pessoas doam
     const doacao = blocoDaDoacao(v, base, original, () => anotar());
 
     // ---- autorização
@@ -1448,13 +1529,16 @@
           if (original) {
             const atual = achar(dados, id);
             if (!deixarPassar && parteDoFormulario(atual) !== parteDoFormulario(original)) throw new Falha('conflito', 'mudou');
-            for (const k of mudou) if (c[k] === null) delete atual[k]; else atual[k] = c[k];
+            for (const k of mudou) {
+              if (k === 'mercadopago') mudarAutomatico(atual, c[k]);
+              else if (c[k] === null) delete atual[k]; else atual[k] = c[k];
+            }
           } else {
-            const { titulo: tit, resumo, categoria, capa: foto1, capa_descricao, beneficiario, meta, arrecadado, doacoes, historia, uso_do_dinheiro, pix, infinitepay } = c;
+            const { titulo: tit, resumo, categoria, capa: foto1, capa_descricao, beneficiario, meta, arrecadado, doacoes, historia, uso_do_dinheiro, mercadopago, pix } = c;
             const outrasIds = new Set(dados.campanhas.filter((x) => !ehExemplo(x)).map((x) => x.id));
             if (outrasIds.has(novoId)) throw new Falha('conflito', 'Já existe uma vaquinha com este título. Mude um pouco o título e publique de novo.');
             dados.campanhas = [{ id: novoId, status: 'aberta', titulo: tit, resumo, categoria, capa: foto1, capa_descricao, beneficiario, criada_em: hoje, meta, arrecadado, doacoes,
-              atualizado_em: hoje, historia, uso_do_dinheiro, ...(pix && { pix }), ...(infinitepay && { infinitepay }) }, ...dados.campanhas.filter((x) => !ehExemplo(x))];
+              atualizado_em: hoje, historia, uso_do_dinheiro, ...(mercadopago && { mercadopago }), ...(pix && { pix }) }, ...dados.campanhas.filter((x) => !ehExemplo(x))];
           }
           if (perfil) {
             dados.site.instagram = lerInstagram(perfil.valor) || '';
@@ -1466,7 +1550,7 @@
         aplicar(teste);
         const motivos = vaiPedirConfirmacao(base.dados, teste);
         const juntos = motivos.length > 1 ? `${motivos.slice(0, -1).join(', ')} e ${motivos[motivos.length - 1]}` : motivos[0];
-        const trocouConta = mudou.includes('pix') || mudou.includes('infinitepay');
+        const trocouConta = mudou.includes('pix') || mudou.includes('mercadopago');
         await janela(original ? 'Publicar as mudanças?' : 'Publicar a vaquinha?', (fechar) => h('form', { novalidate: true, onsubmit: async (ev) => {
           ev.preventDefault();
           if (perfil && !perfil.errar(lerInstagram(perfil.valor) === null ? 'Digite só o nome do perfil, como aparece no Instagram.' : '')) { perfil.entrada.focus(); return; }
@@ -1487,7 +1571,7 @@
         } },
         h('div.pn-revisao', null, h('img', { src: capa.url, alt: '', width: 1200, height: 675 }), h('div', null, h('strong', null, c.titulo), h('span', null, `Meta de ${reais(c.meta)}`))),
         original && h('p', null, 'O que muda: ', h('strong', null, mudou.map((k) => NOMES_DOS_CAMPOS[k]).join(', ')), '.'),
-        (!original || trocouConta) && h('div.pn-destino', null, caixaIcone('escudo'), h('div', null, destinos(c).map(([onde, quem]) => h('p', null, 'O dinheiro vai para ', h('strong', null, quem), h('code.pn-chave', null, onde))))),
+        (!original || trocouConta) && h('div.pn-destino', null, caixaIcone('escudo'), h('div', null, destinos(c, base.dados.site).map(([onde, quem], i) => h('p', null, i ? 'De reserva, vai para ' : 'O dinheiro vai para ', h('strong', null, quem), h('code.pn-chave', null, onde))))),
         perfil && perfil.el,
         motivos.length > 0 && h('div.pn-nota', null, icone('info'), h('p', null, `O GitHub vai pedir a sua confirmação, porque ${juntos}. O painel mostra o botão daqui a pouco.`)),
         h('div.pn-botoes', null, botao('Publicar', { type: 'submit', classe: 'botao-cheio botao-grande' }), botao('Voltar', { onclick: () => fechar() }))));
@@ -1496,7 +1580,7 @@
 
     const verPrevia = async () => {
       await capa.pronta();
-      janela('Assim vai ficar no site', () => previa({ ...(original || { arrecadado: t.arrecadado.numero, doacoes: parseInt(t.doacoes.entrada.value, 10) || 0 }), ...montar() }, capa.url), { classe: 'pn-previa' });
+      janela('Assim vai ficar no site', () => previa({ ...(original || { arrecadado: t.arrecadado.numero, doacoes: parseInt(t.doacoes.entrada.value, 10) || 0 }), ...montar(), mercadopago: original && original.mercadopago }, capa.url), { classe: 'pn-previa' });
     };
     const botaoPublicar = botao(original ? 'Publicar mudanças' : 'Publicar', { type: 'submit', classe: 'botao-cheio' });
     const bloco = (figura, nomeDoBloco, ...conteudo) => h('section.bloco.pn-bloco', null, h('h2', null, caixaIcone(figura), nomeDoBloco), conteudo);
@@ -1522,125 +1606,61 @@
     ]);
   }
 
-  // PIX direto, InfinitePay ou os dois. Começa como a última vaquinha; a primeira de todas começa pelo PIX.
+  // PIX automático, chave PIX ou os dois, com a chave de reserva. Com o servidor ligado, vaquinha nova começa no automático.
   function blocoDaDoacao(v, base, original, aoMudar) {
+    const p = ligacao(base.dados.site);
     const outras = base.dados.campanhas.filter((c) => !ehExemplo(c) && c !== original);
     const modelo = original || outras.find(aberta) || outras[0];
-    const usa = v.usa || (modelo ? { pix: !!(modelo.pix && modelo.pix.chave), infinitepay: !!(modelo.infinitepay && modelo.infinitepay.tag) } : { pix: true, infinitepay: false });
+    let usa = { automatico: !!p && (original ? automatica(original) : true), pix: modelo ? !!(modelo.pix && modelo.pix.chave) : !p };
+    if (v.usa && v.usa.semServidor && p) usa.pix = usa.pix || !!(v.usa.pix && v.pix && v.pix.chave);     // rascunho de antes de ligar
+    else if (v.usa) usa = { automatico: !!(v.usa.automatico && p), pix: !!v.usa.pix };
     const pix = blocoDoPix(v.pix || {}, base, original, aoMudar);
-    const infinitepay = blocoDaInfinitePay(v.infinitepay || {}, outras, original, aoMudar);
+    const automatico = p && blocoDoAutomatico(v.mercadopago || {}, p, outras, aoMudar);
     const erro = h('p.dica.erro', { hidden: true, role: 'alert' }, 'Escolha pelo menos um jeito de doar.');
-    const forma = (qual, nome, texto, conteudo) => {
-      const corpo = h('div.pn-forma-corpo', { hidden: !usa[qual] }, conteudo);
-      const caixa = h('input', { type: 'checkbox', checked: usa[qual], onchange: () => { usa[qual] = caixa.checked; corpo.hidden = !caixa.checked; erro.hidden = true; aoMudar(); } });
-      return h('div.pn-forma', null, h('label.pn-opcao', null, caixa, h('span', null, h('strong', null, nome), h('small', null, texto))), corpo);
+
+    const forma = (qual, conteudo) => {
+      const nome = h('strong'), texto = h('small'), corpo = h('div.pn-forma-corpo', null, conteudo);
+      const caixa = h('input', { type: 'checkbox', checked: usa[qual], disabled: qual === 'automatico' && !p, onchange: () => { usa[qual] = caixa.checked; erro.hidden = true; atualizar(); aoMudar(); } });
+      const el = h('div.pn-forma', null, h('label.pn-opcao', null, caixa, h('span', null, nome, texto)), corpo);
+      return { el, dizer(titulo, explicacao) { nome.textContent = titulo; texto.textContent = explicacao; corpo.hidden = !usa[qual]; } };
     };
-    const el = h('div', null, h('p.dica.pn-forma-dica', null, 'Escolha um jeito, ou os dois.'),
-      forma('pix', 'PIX', 'A pessoa copia o código no site e paga no app do banco dela. Com uma chave PIX da sua conta da InfinitePay, o dinheiro cai direto lá.', pix.el),
-      forma('infinitepay', 'Cartão, pela InfinitePay', 'A pessoa escolhe o valor aqui no site e paga com cartão ou PIX na página da InfinitePay.', infinitepay.el), erro);
+    const formas = { automatico: forma('automatico', automatico && automatico.el), pix: forma('pix', pix.el) };
+    function atualizar() {
+      formas.automatico.dizer('PIX automático', p ? `O site confirma cada doação e soma sozinho. Cai na conta de ${p.titular}, no Mercado Pago.`
+        : 'O site confirma cada doação e soma sozinho. Ainda não está ligado.');
+      if (usa.automatico) formas.pix.dizer('Chave PIX de reserva', 'Só aparece se o PIX automático falhar. Estas doações você soma à mão.');
+      else formas.pix.dizer('Chave PIX', 'A pessoa copia o código e paga no app do banco. Você olha o extrato e digita o total aqui no painel.');
+      pix.reserva(usa.automatico);
+    }
+    atualizar();
+    const el = h('div', null, formas.automatico.el,
+      !p && h('p.pn-ligar', null, h('a', { href: '#pix-automatico' }, 'Ligar o PIX automático'), ' (o que você já escreveu fica guardado)'),
+      formas.pix.el, erro);
     return {
       el,
-      digitado: () => ({ usa: { ...usa }, pix: pix.digitado(), infinitepay: infinitepay.digitado() }),
-      valor: () => ({ pix: usa.pix ? pix.valor() : null, infinitepay: usa.infinitepay ? infinitepay.valor() : null }),
+      digitado: () => ({ usa: { ...usa, ...(!p && { semServidor: true }) }, pix: pix.digitado(), ...(automatico && { mercadopago: automatico.digitado() }) }),
+      valor: () => ({ mercadopago: usa.automatico ? automatico.valor() : null, pix: usa.pix ? pix.valor() : null }),
       conferir() {
-        erro.hidden = usa.pix || usa.infinitepay;
-        if (!erro.hidden) return [el.querySelector('input')];
-        return [...(usa.pix ? pix.conferir() : []), ...(usa.infinitepay ? infinitepay.conferir() : [])];
+        erro.hidden = usa.automatico || usa.pix;
+        if (!erro.hidden) return [el.querySelector('input:not([disabled])')];
+        return usa.pix ? pix.conferir() : [];
       },
     };
   }
 
-  // A conta da InfinitePay. Conta nova pede um teste: o painel cria um pagamento nela, e a pessoa vê de quem é a página.
-  function blocoDaInfinitePay(inicial, outras, original, aoMudar) {
-    const contaDe = (i) => `${i.tag}|${limpo(i.titular)}`;
-    const jaUsadas = [original, ...outras].filter((c) => c && c.infinitepay && c.infinitepay.tag).map((c) => c.infinitepay);
-    const conhecidas = new Set(jaUsadas.map(contaDe));
-    const v = inicial.tag === undefined && inicial.titular === undefined && jaUsadas.length ? jaUsadas[0] : inicial;
-    const tag = campo('InfiniteTag', { valor: v.tag && '$' + v.tag.replace(/^\$/, ''), max: 62, spellcheck: 'false', autocapitalize: 'off', placeholder: '$sua-conta', dica: 'O nome da sua conta no app da InfinitePay. Começa com $.' });
-    const dono = campo('Nome do dono da conta', { valor: v.titular, max: 60, dica: 'Aparece no site, para quem doa saber quem recebe.' });
-    const conferi = h('input', { type: 'checkbox', checked: !!inicial.conferi });
-    const erroConferi = h('p.dica.erro', { hidden: true, role: 'alert' });
-    const nomeTeste = h('strong');
-    const resposta = h('div', { role: 'status' });
-    const marcar = h('label.pn-marcar', { hidden: !inicial.conferi }, conferi, h('span', null, 'Conferi: a página que abriu é da conta de ', nomeTeste, '.'));
-    const testar = botao('Testar a conta', { onclick: testarConta });
-    const teste = h('div.pn-teste', { hidden: true }, h('h3', null, 'Teste antes de publicar'),
-      h('p', null, 'O painel pede à InfinitePay uma página de pagamento de R$ 20,00 nesta conta. Não precisa pagar.'),
-      h('div.pn-botoes', null, testar), resposta, marcar, erroConferi);
+  // Quem recebe é sempre a conta ligada em "PIX automático". Aqui só dá para dizer quem é a pessoa.
+  function blocoDoAutomatico(inicial, p, outras, aoMudar) {
+    const outra = outras.find(automatica);
+    const relacao = campo(`Quem é ${p.titular}`, { valor: inicial.relacao === undefined && outra ? outra.mercadopago.relacao : inicial.relacao, max: 90, opcional: true, placeholder: 'cuida das vaquinhas deste site' });
     const exemploDeFrase = h('p.pn-frase', { 'aria-live': 'polite' });
-    const atual = () => contaDe({ tag: conferirTag(tag.entrada.value).tag || '', titular: dono.valor });
-    let testada = inicial.conferi ? atual() : '';
-
-    function atualizar() {
-      exemploDeFrase.hidden = !dono.valor;
-      trocar(exemploDeFrase, 'No site: “O dinheiro vai para a conta de ', h('strong', null, dono.valor), ' na InfinitePay.”');
-      nomeTeste.textContent = dono.valor;
-      teste.hidden = !conferirTag(tag.entrada.value).tag || !dono.valor || conhecidas.has(atual());
-      if (testada && testada !== atual()) {     // mudou a conta ou o nome: precisa testar de novo
-        testada = '';
-        conferi.checked = false;
-        marcar.hidden = true;
-        trocar(resposta);
-      }
-    }
-    async function testarConta() {
-      const conta = atual();
-      erroConferi.hidden = true;
-      await comBotao(testar, async (andamento) => {
-        andamento('Perguntando à InfinitePay…');
-        let r = null;
-        try {
-          r = await V.pedirInfinitePay('/links', { handle: conferirTag(tag.entrada.value).tag, items: [{ quantity: 1, price: 2000, description: 'Teste do site de vaquinhas' }] });
-        } catch { /* sem resposta: o recado está logo abaixo */ }
-        if (conta !== atual()) return;
-        const pagina = V.daInfinitePay(r && r.url);
-        testada = pagina ? conta : '';
-        marcar.hidden = !pagina;
-        if (pagina) {
-          trocar(resposta, h('p', null, 'A InfinitePay aceitou esta conta. Agora abra a página e veja se ela é mesmo a sua.'),
-            h('div.pn-botoes', null, linkFora('Abrir a página', pagina)));
-        } else if (r && r.error === 'external_checkout_not_enabled') {
-          trocar(resposta, h('p.dica.erro', null, 'A InfinitePay não aceitou esta conta. Veja se a InfiniteTag está igual à do app e se “Habilitar checkout integrado” está ligado.'),
-            h('div.pn-botoes', null, linkFora('Abrir as configurações', 'https://app.infinitepay.io/external-checkout#configuracoes')));
-        } else {
-          trocar(resposta, h('p.dica.erro', null, 'A InfinitePay não respondeu como devia. Veja se a internet está funcionando e tente de novo.'));
-        }
-      });
-    }
-    function arrumar() {
-      if (!tag.valor) return;
-      const r = conferirTag(tag.entrada.value);
-      if (r.erro) { tag.errar(r.erro); return; }
-      tag.valor = '$' + r.tag;
-    }
-    tag.entrada.addEventListener('blur', arrumar);
-    for (const c of [tag, dono]) c.entrada.addEventListener('input', atualizar);
-    conferi.addEventListener('change', () => { erroConferi.hidden = true; aoMudar(); });
+    const limpa = () => relacao.valor.replace(/\.$/, '').replace(/^que /i, '');
+    const atualizar = () => trocar(exemploDeFrase, 'No site: “O dinheiro vai para ', h('strong', null, p.titular), limpa() ? `, que ${limpa()}` : '', '.”');
+    relacao.entrada.addEventListener('input', () => { atualizar(); aoMudar(); });
     atualizar();
-
     return {
-      el: h('div', null,
-        h('div.pn-nota', null, icone('alerta'), h('p', null, frase('O contrato da InfinitePay diz que a página de pagamento dela é para vender produtos e serviços. **Antes de usar para doações, pergunte ao suporte e guarde a resposta por escrito.** Sem essa autorização, o dinheiro pode ficar preso.'))),
-        h('details.pn-como', { open: !v.tag }, h('summary', null, 'Como preparar a conta'), h('ol.pn-lista', null,
-          h('li', null, frase('No app ou no site da InfinitePay, abra **Configurações do Checkout**.')),
-          h('li', null, frase('Ligue **Habilitar checkout integrado**.')),
-          h('li', null, frase('Copie a sua **InfiniteTag** e cole aqui embaixo.'))),
-          h('p.dica', null, 'Os nomes podem mudar um pouco de uma versão do app para outra.')),
-        tag.el, dono.el, teste, exemploDeFrase),
-      digitado: () => ({ tag: tag.entrada.value, titular: dono.entrada.value, conferi: conferi.checked }),
-      valor: () => ({ tag: conferirTag(tag.entrada.value).tag || '', titular: dono.valor }),
-      conferir() {
-        const ruins = [
-          !tag.errar(conferirTag(tag.entrada.value).erro) && tag,
-          !dono.errar(/[A-Za-z]/.test(semAcento(dono.valor)) ? '' : 'Digite o nome de quem é a conta.') && dono,
-        ].filter(Boolean);
-        if (!ruins.length && !teste.hidden && !(testada && conferi.checked)) {
-          erroConferi.textContent = testada ? 'Abra a página de teste, confira e marque aqui.' : 'Toque em “Testar a conta” antes de publicar.';
-          erroConferi.hidden = false;
-          ruins.push(testada ? conferi : testar);
-        }
-        return ruins;
-      },
+      el: h('div', null, relacao.el, exemploDeFrase),
+      digitado: () => ({ relacao: relacao.entrada.value }),
+      valor: () => ({ ligado: true, ...(limpa() && { relacao: limpa() }) }),
     };
   }
 
@@ -1661,6 +1681,7 @@
     };
     const relacao = campo('Quem é essa pessoa', { valor: inicial.relacao, max: 90, opcional: true, placeholder: 'é a dona da casa' });
     const exemploDeFrase = h('p.pn-frase', { 'aria-live': 'polite' });
+    const sobreQuem = h('div', null, relacao.el, exemploDeFrase);
     const conferi = h('input', { type: 'checkbox', checked: !!inicial.conferi });
     const erroConferi = h('p.dica.erro', { hidden: true, role: 'alert' }, 'Faça o teste no app do banco e marque aqui.');
     const nomeTeste = h('strong');
@@ -1719,7 +1740,8 @@
         lista.length > 0 && h('div.pn-opcoes', { role: 'radiogroup', 'aria-label': 'Chave PIX' },
           lista.map((p) => opcao(p, h('span', null, h('strong', null, p.titular), h('code', null, p.chave)))),
           opcao(null, h('span', null, h('strong', null, 'Outra chave PIX'), h('small', null, 'Vai pedir um teste no app do banco')))),
-        campos, relacao.el, exemploDeFrase),
+        campos, sobreQuem),
+      reserva: (sim) => { sobreQuem.hidden = sim; },
       digitado: () => ({ ...(usar || { chave: t.chave.entrada.value, titular: t.titular.entrada.value, cidade: t.cidade.entrada.value }), relacao: relacao.entrada.value, conferi: conferi.checked }),
       valor() {
         const base1 = usar ? { chave: usar.chave, titular: usar.titular, cidade: usar.cidade }
@@ -1742,21 +1764,282 @@
 
   // Desenho aproximado da página, com o mesmo CSS do site.
   function previa(c, urlDaFoto) {
-    const p = porcento(c), falta = c.meta - (Number(c.arrecadado) || 0);
+    const p = porcento(c), falta = c.meta - arrecadado(c), quantas = quantasDoacoes(c);
     const total = (c.uso_do_dinheiro || []).reduce((s, i) => s + i.valor, 0) || 1;
     return h('div.campanha', null,
       h('div.cabeca', null, h('div.cabeca-selos', null, h('span.categoria', null, c.categoria || 'Tipo')), h('p.pn-previa-titulo', null, c.titulo || 'Título da vaquinha'),
         h('p.resumo', null, c.resumo || 'Resumo'), h('figure.capa-moldura', null, urlDaFoto && h('img', { src: urlDaFoto, alt: c.capa_descricao || '', width: 1200, height: 675 })),
         c.beneficiario && h('div.faixa-dados', null, h('div.faixa-dado', null, h('span.icone-redondo', null, icone('coracao')), h('div', null, h('span', null, 'Para ajudar'), h('strong', null, c.beneficiario))))),
       h('aside.lateral', null, h('div.painel', null,
-        h('p.painel-valor', null, h('strong', null, reais(Number(c.arrecadado) || 0)), h('span', null, 'arrecadados')), h('p.painel-meta', null, `de ${reais(c.meta || 0)}`), barra(p, true),
-        h('p.painel-linha', null, h('span', null, h('strong', null, textoPorcento(p)), ' da meta'), c.doacoes > 0 && h('span', null, plural(c.doacoes, 'doação', 'doações'))),
+        h('p.painel-valor', null, h('strong', null, reais(arrecadado(c))), h('span', null, 'arrecadados')), h('p.painel-meta', null, `de ${reais(c.meta || 0)}`), barra(p, true),
+        h('p.painel-linha', null, h('span', null, h('strong', null, textoPorcento(p)), ' da meta'), quantas > 0 && h('span', null, plural(quantas, 'doação', 'doações'))),
         falta > 0 && h('p.painel-falta', null, icone('alvo'), h('span', null, 'Faltam ', h('strong', null, reais(falta)), ' para a meta')),
-        h('span.botao.botao-cheio.botao-grande.botao-largo', { 'aria-hidden': 'true' }, icone('coracao'), c.infinitepay ? 'Doar agora' : 'Doar com PIX'))),
+        h('span.botao.botao-cheio.botao-grande.botao-largo', { 'aria-hidden': 'true' }, icone('coracao'), 'Doar com PIX'))),
       h('div.corpo', null,
         h('section.bloco.historia', null, h('h2', null, caixaIcone('livro'), 'A história'), (c.historia || []).map((x) => h('p', null, x))),
         c.uso_do_dinheiro && c.uso_do_dinheiro.length > 0 && h('section.bloco', null, h('h2', null, caixaIcone('alvo'), 'O que a meta vai pagar'),
           h('ul.gastos', null, c.uso_do_dinheiro.map((i) => h('li', null, h('div.gasto-linha', null, h('span', null, i.item), h('strong', null, reais(i.valor))), h('div.gasto-barra', null, h(`span.w-${Math.min(100, Math.max(1, Math.round(i.valor / total * 100)))}`))))))));
+  }
+
+
+  // ================================================================ PIX automático
+
+  // Liga uma vez só, em três passos: conectar o servidor, pagar um PIX de teste e guardar a conta nos dados do site.
+  // Depois disso, cada vaquinha escolhe no formulário se usa.
+  const TESTE_DO_PIX = 'painel-teste-do-pix';     // ir ao app do banco pode fechar esta página: na volta, o teste continua
+
+  // Pergunta ao servidor em que pé ele está. Se ele não servir, levanta uma Falha que diz o porquê.
+  async function conhecerServidor(endereco) {
+    let s;
+    try { s = await noServidor(endereco, '/conta'); } catch {
+      throw new Falha('sem-resposta', 'Este endereço não respondeu. Veja se ele está igual ao da página do servidor, na Cloudflare.');
+    }
+    if (s.servidor !== 'pagamentos-das-vaquinhas') throw new Falha('campo', 'Este endereço abriu, mas não é o servidor de pagamentos do site.');
+    const site = limpo(s.site).replace(/\/+$/, '');
+    if (OFICIAL && site !== OFICIAL.replace(/\/+$/, '')) throw new Falha('campo', `Este servidor só atende o site ${site}.`);
+    return s;
+  }
+
+  // O que está certo no servidor e o que falta, com o lugar de arrumar.
+  function checagem(s) {
+    const linhas = [
+      [s.banco, s.banco ? 'Banco de dados ligado.' : 'Falta o banco de dados. Na Cloudflare, ele entra em Bindings, com o nome BANCO.'],
+      [s.token === 'ok', { ok: 'Chave do Mercado Pago aceita.', falta: 'Falta a chave do Mercado Pago. Na Cloudflare, é o Secret MP_TOKEN.',
+        teste: 'A chave do Mercado Pago é a de teste. Troque o Secret MP_TOKEN pelo Access Token de produção.' }[s.token]
+        || 'O Mercado Pago não aceitou a chave. Copie de novo o Access Token de produção para o Secret MP_TOKEN.'],
+      [s.aviso === 'ok', { ok: 'Avisos do Mercado Pago chegando.', esperando: 'Nenhum aviso do Mercado Pago chegou ainda.',
+        falta: 'Falta a assinatura secreta, o Secret MP_SEGREDO. Sem ela as doações também são confirmadas, só que mais devagar.' }[s.aviso]
+        || 'A assinatura secreta está errada. Copie de novo a do Mercado Pago para o Secret MP_SEGREDO.'],
+      s.busca === false && [false, 'A última conferência com o Mercado Pago falhou. O servidor tenta de novo sozinho.'],
+    ];
+    return h('ul.pn-checagem', null, linhas.filter(Boolean).map(([certo, texto]) => h('li', { class: certo && 'certo' }, icone(certo ? 'check' : 'alerta'), h('span', null, texto))));
+  }
+
+  async function verPixAutomatico(parte) {
+    const base = await carregar();
+    const p = ligacao(base.dados.site);
+    const pronta = p && parte !== 'trocar';
+    return h('div.pn-form', null, pronta || !p ? voltarPara('inicio', 'Suas vaquinhas') : voltarPara('pix-automatico'), titulo('PIX automático'),
+      h('p.resumo', null, 'A pessoa paga no app do banco dela, o site confirma na hora e o total da vaquinha sobe sozinho.'),
+      pronta ? ligacaoPronta(p, base) : ligarServidor(p, base));
+  }
+
+  function ligacaoPronta(p, base) {
+    const endereco = lerServidor(p.servidor);
+    const lugar = h('div', { role: 'status' });
+    async function olhar() {
+      trocar(lugar, carregando('Perguntando ao servidor…'));
+      const pagina = (rotulo) => linkFora(rotulo, endereco, { classe: 'botao-fantasma botao-pequeno' });
+      try {
+        const s = await conhecerServidor(endereco);
+        trocar(lugar, s.conta && s.conta !== p.conta && h('div.pn-nota', null, icone('alerta'), h('p', null, h('strong', null, 'O servidor está recebendo em outra conta do Mercado Pago'),
+          `, a nº ${s.conta}${s.nome ? `, de ${s.nome}` : ''}. Se foi você que trocou, ligue de novo. Se não foi, troque já as senhas do Mercado Pago e da Cloudflare.`)),
+        checagem(s), h('div.pn-botoes', null, pagina('Abrir a página do servidor')));
+      } catch (erro) {
+        if (!erro.tipo) throw erro;
+        trocar(lugar, h('p.dica.erro', null, erro.tipo === 'sem-resposta' ? 'O servidor não respondeu agora. Enquanto ele não volta, só recebem as vaquinhas com chave PIX de reserva.' : erro.message),
+          h('div.pn-botoes', null, botao('Perguntar de novo', { classe: 'botao-fantasma botao-pequeno', onclick: olhar }), pagina('Abrir o servidor')));
+      }
+    }
+    paraLigar.push(olhar);
+    const abertas = base.dados.campanhas.filter((c) => aberta(c) && !ehExemplo(c)), sem = abertas.filter((c) => !automatica(c));
+    return [
+      h('section.bloco.pn-bloco', null, h('h2', null, caixaIcone('qr'), 'Está ligado'),
+        h('div.pn-destino', null, caixaIcone('escudo'), h('div', null, h('p', null, 'O dinheiro vai para ', h('strong', null, p.titular), h('code.pn-chave', null, `Mercado Pago, conta nº ${p.conta}`)))),
+        lugar,
+        abertas.length > 0 && h('p.pn-quais', null, sem.length ? ['Ainda recebem só pela chave PIX: ', h('strong', null, sem.map((c) => c.titulo).join(', ')), '. Para mudar, toque em Editar na vaquinha.']
+          : 'Todas as vaquinhas abertas recebem por aqui.')),
+      h('div.pn-botoes', null, h('a.botao.botao-fantasma', { href: '#pix-automatico/trocar' }, h('span', null, 'Trocar a conta ou o servidor')))];
+  }
+
+  function ligarServidor(antiga, base) {
+    const faltaLigar = (dados) => dados.campanhas.filter((c) => aberta(c) && !ehExemplo(c) && !automatica(c) && c.id.length <= 51);
+    const guardada = guardado(TESTE_DO_PIX);
+    let teste = guardada && Date.now() - guardada.desde < 20 * 3600000 ? guardada : null;
+    let servidor = '', conta = {}, relogio = 0, saiu = false;
+
+    const etapa = (n, nome, ...conteudo) => {
+      const dentro = h('div', { hidden: n > 1 }, conteudo);
+      const li = passo(n, nome, dentro);
+      li.classList.toggle('pn-passo-fechado', n > 1);
+      return {
+        li,
+        abrir() { li.classList.remove('pn-passo-fechado'); dentro.hidden = false; },
+        concluir(titulo1, texto) {
+          li.classList.add('pn-passo-feito');
+          trocar(li.querySelector('.pn-passo-corpo'), h('h2', null, titulo1), h('p.pn-certo', null, icone('check'), h('span', null, texto)));
+        },
+      };
+    };
+
+    // ---- 1: o endereço do servidor
+    const endereco = campo('Endereço do servidor', { valor: teste ? teste.servidor : antiga ? antiga.servidor : '', inputmode: 'url', autocapitalize: 'off', spellcheck: 'false',
+      placeholder: 'https://pagamentos.sua-conta.workers.dev', dica: 'Fica na página do servidor, na Cloudflare, e termina em workers.dev.' });
+    const falta = h('div', { role: 'status' });
+    const primeira = etapa(1, 'Conecte o servidor',
+      h('p', null, frase('O guia **LIGAR-O-PIX-AUTOMATICO.txt** mostra como criar o servidor e onde está o endereço dele. Se você não recebeu o guia, peça para quem fez o site.')),
+      h('form', { novalidate: true, onsubmit: conectar }, endereco.el, falta, h('div.pn-botoes', null, botao('Conectar', { type: 'submit', classe: 'botao-cheio' }))));
+
+    async function conectar(ev) {
+      if (ev) ev.preventDefault();
+      const digitado = lerServidor(endereco.entrada.value);
+      trocar(falta);
+      if (!endereco.errar(digitado ? '' : 'O endereço termina em workers.dev. Copie da página do servidor, na Cloudflare.')) { endereco.entrada.focus(); return; }
+      await comBotao(primeira.li.querySelector('.botao'), async (dizer) => {
+        dizer('Conectando…');
+        let s;
+        try { s = await conhecerServidor(digitado); } catch (erro) {
+          if (!erro.tipo) throw erro;
+          endereco.errar(erro.message);
+          return;
+        }
+        if (!s.pronto) {
+          trocar(falta, h('p', null, 'O servidor respondeu, mas falta terminar de arrumar:'), checagem(s), h('div.pn-botoes', null, linkFora('Abrir a página do servidor', digitado, { classe: 'botao-fantasma botao-pequeno' })));
+          return;
+        }
+        servidor = digitado;
+        conta = s;
+        primeira.concluir('Servidor conectado', s.nome ? `Mercado Pago de ${s.nome}${s.conta ? `, conta nº ${s.conta}` : ''}.` : 'A chave do Mercado Pago foi aceita.');
+        segunda.abrir();
+        if (teste && teste.servidor === servidor) mostrarTeste(); else email.entrada.focus();
+      });
+    }
+
+    // ---- 2: o PIX de teste
+    const MOTIVOS = {
+      origem: 'O servidor só aceita pedidos feitos no site verdadeiro. Abra o painel pelo endereço que você guardou.',
+      configuracao: 'O Mercado Pago não aceitou a chave do servidor. Abra a página do servidor para ver o que falta.',
+      muitos: 'Foram muitos pedidos seguidos. Espere um minuto e tente de novo.',
+      indisponivel: 'O Mercado Pago não fez o PIX. Veja no app dele se a sua conta tem uma chave PIX cadastrada e tente de novo.',
+      'sem-resposta': 'O servidor não respondeu. Tente de novo.',
+      venceu: 'Este PIX não vale mais. Faça outro.',
+    };
+    const email = campo('Seu e-mail', { type: 'email', inputmode: 'email', autocomplete: 'email', autocapitalize: 'none', spellcheck: 'false', dica: 'O Mercado Pago pede um e-mail em cada PIX. O seu não fica guardado.' });
+    const semTeste = h('p.dica.erro', { hidden: true, role: 'alert' });
+    const formTeste = h('form', { novalidate: true, onsubmit: pedirTeste }, email.el, semTeste, h('div.pn-botoes', null, botao('Fazer o PIX de teste', { type: 'submit', classe: 'botao-cheio' })));
+    const qr = h('div.qr', { role: 'img', 'aria-label': 'QR code do PIX de teste' });
+    const pagar = h('div', { hidden: true },
+      h('div.pn-botoes', null, h('button.botao.botao-cheio', { type: 'button', onclick: (ev) => V.copiar(teste.codigo, ev.currentTarget, 'Código copiado! Cole no app do banco.') }, icone('copiar'), h('span', null, 'Copiar o código PIX'))),
+      h('details', { open: matchMedia('(pointer: fine)').matches }, h('summary', null, 'Pagar com outro celular (QR code)'), qr),
+      h('div.esperando', null, h('span.esperando-sinal', { 'aria-hidden': 'true' }), h('p', { role: 'status' }, h('strong', null, 'Esperando o pagamento…'), 'Repare no nome de quem recebe, no app do banco: você vai usar no próximo passo.')),
+      h('p', null, h('button.link-botao', { type: 'button', onclick: () => outroTeste() }, 'Fazer outro PIX')));
+    const segunda = etapa(2, 'Pague R$ 1,00 de teste',
+      h('p', null, 'É um PIX de verdade, para provar que o caminho inteiro funciona. Pague pelo app de outro banco: o dinheiro cai na sua conta do Mercado Pago.'),
+      h('div.pn-teste', null, formTeste, pagar));
+
+    async function pedirTeste(ev) {
+      ev.preventDefault();
+      const meu = lerEmail(email.valor);
+      semTeste.hidden = true;
+      if (!email.errar(meu ? '' : 'Digite o seu e-mail, como nome@exemplo.com.')) { email.entrada.focus(); return; }
+      await comBotao(formTeste.querySelector('.botao'), async (dizer) => {
+        dizer('Fazendo o PIX…');
+        try {
+          const r = await noServidor(servidor, '/doar', { vaquinha: '_teste', valor: 100, email: meu });
+          const campos = V.lerCodigo(r.codigo);
+          if (!campos || Math.round(Number(campos['54']) * 100) !== 100) throw new Error('indisponivel');
+          teste = { servidor, chave: r.chave, codigo: r.codigo, desde: Date.now() };
+        } catch (erro) {
+          if (erro.message === 'email') email.errar('O Mercado Pago não aceitou este e-mail. Tente outro.');
+          else outroTeste(erro.message);
+          return;
+        }
+        guardar(TESTE_DO_PIX, teste);
+        mostrarTeste();
+      });
+    }
+
+    function mostrarTeste() {
+      formTeste.hidden = true;
+      pagar.hidden = false;
+      V.desenharQr(qr, teste.codigo);
+      acompanhar();
+    }
+
+    function outroTeste(motivo) {
+      clearTimeout(relogio);
+      teste = null;
+      guardar(TESTE_DO_PIX, null);
+      pagar.hidden = true;
+      formTeste.hidden = false;
+      semTeste.hidden = !motivo;
+      semTeste.textContent = motivo ? MOTIVOS[motivo] || MOTIVOS.indisponivel : '';
+    }
+
+    async function acompanhar() {
+      const este = teste;
+      const r = await noServidor(servidor, `/doacao/${este.chave}`).catch((erro) => ({ estado: erro.message }));
+      if (saiu || teste !== este) return;
+      if (r.estado === 'pago') chegou();
+      else if (['vencido', 'devolvido', 'nao_achei'].includes(r.estado)) outroTeste('venceu');
+      else relogio = setTimeout(acompanhar, 3000);
+    }
+
+    async function chegou() {
+      // Depois do primeiro PIX o servidor sabe o número da conta, mesmo que o Mercado Pago não deixe ler o nome dela.
+      conta = await conhecerServidor(servidor).catch(() => conta);
+      if (saiu) return;
+      segunda.concluir('Teste pago', 'O dinheiro entrou, e o site ficou sabendo sozinho.');
+      titular.valor = limpo(conta.nome).slice(0, 60);
+      numeroDaConta.el.hidden = !!conta.conta;
+      mostrarFrase();
+      terceira.abrir();
+      terceira.li.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      V.avisar('Chegou! O PIX de teste foi confirmado.');
+    }
+
+    // ---- 3: guardar a conta nos dados do site
+    const titular = campo('Nome que apareceu no app do banco', { max: 60, dica: 'Escreva igual: quem doa vai conferir este nome antes de pagar.' });
+    const numeroDaConta = campo('Número da sua conta no Mercado Pago', { inputmode: 'numeric', max: 20, dica: 'Está no app do Mercado Pago, nos dados da conta.' });
+    const exemploDeFrase = h('p.pn-frase', { 'aria-live': 'polite' });
+    const mostrarFrase = () => {
+      exemploDeFrase.hidden = !titular.valor;
+      trocar(exemploDeFrase, 'No site: “O dinheiro vai para ', h('strong', null, titular.valor), '.”');
+    };
+    titular.entrada.addEventListener('input', mostrarFrase);
+    const quantas = faltaLigar(base.dados).length;
+    const nasAbertas = h('input', { type: 'checkbox', checked: true });
+    const terceira = etapa(3, 'Ligue no site', h('form', { novalidate: true, onsubmit: ligar }, titular.el, numeroDaConta.el, exemploDeFrase,
+      quantas > 0 && h('label.pn-marcar.pn-nas-abertas', null, nasAbertas, h('span', null, quantas === 1 ? 'Usar também na vaquinha que já está aberta.' : `Usar também nas ${quantas} vaquinhas que já estão abertas.`)),
+      h('div.pn-botoes', null, botao('Ligar o PIX automático', { type: 'submit', classe: 'botao-cheio' })),
+      h('p.dica', null, 'O GitHub vai pedir a sua confirmação, porque isto diz para onde vai o dinheiro.')));
+
+    async function ligar(ev) {
+      ev.preventDefault();
+      const nova = { servidor, conta: conta.conta || numeroDaConta.valor.replace(/\D/g, ''), titular: titular.valor };
+      const ruins = [
+        !titular.errar(/[A-Za-z]/.test(semAcento(nova.titular)) ? '' : 'Digite o nome que o app do banco mostrou.') && titular,
+        !numeroDaConta.errar(/^\d{4,20}$/.test(nova.conta) ? '' : 'Digite só os números da conta.') && numeroDaConta,
+      ].filter(Boolean);
+      if (ruins.length) { levarAoErro(ruins); return; }
+      await comBotao(ev.target.querySelector('.botao'), async (andamento) => {
+        // Servidor novo com conta nova começa do zero: o que entrou na conta antiga passa a contar como somado à mão.
+        const doZero = !!antiga && lerServidor(antiga.servidor) !== servidor && antiga.conta !== nova.conta;
+        if (doZero) await buscarTotais(base.dados.site);
+        const antigos = estado.totais;
+        if (doZero) estado.totais = {};
+        const sha = await enviar({ mensagem: antiga ? 'Conta do PIX automático trocada' : 'PIX automático ligado', andamento, aplicar: (dados) => {
+          for (const c of doZero ? dados.campanhas.filter((x) => x.mercadopago) : []) {
+            const [soma, vezes] = somado(c, antigos);
+            c.arrecadado = centavos((Number(c.arrecadado) || 0) + soma / 100);
+            c.doacoes = (Number(c.doacoes) || 0) + vezes;
+            for (const k of ['valor', 'doacoes', 'em']) delete c.mercadopago[k];
+          }
+          dados.site.pagamentos = nova;
+          if (nasAbertas.checked) for (const c of faltaLigar(dados)) mudarAutomatico(c, { ligado: true });
+        } });
+        guardar(TESTE_DO_PIX, null);
+        depoisDeEnviar(sha, { texto: antiga ? 'Conta do PIX automático trocada' : 'PIX automático ligado' });
+        if (!sha) location.hash = 'inicio';
+      });
+    }
+
+    paraLigar.push(() => {
+      limpezas.push(() => { saiu = true; clearTimeout(relogio); });
+      if (teste) conectar();
+    });
+    return [antiga && h('div.pn-nota', null, icone('info'), h('p', null, 'Hoje o dinheiro vai para ', h('strong', null, antiga.titular), `, conta nº ${antiga.conta}. Nada muda até você terminar os três passos.`)),
+      h('section.bloco.pn-bloco', null, h('ol.pn-passos', null, primeira.li, segunda.li, terceira.li))];
   }
 
 
@@ -1844,15 +2127,15 @@
     const pergunta = (nome, ...resposta) => h('details.bloco.pn-pergunta', null, h('summary', null, nome), h('div', null, resposta.map((r) => (typeof r === 'string' ? h('p', null, frase(r)) : r))));
     return h('div.pn-form', null, voltarPara('inicio', 'Suas vaquinhas'), titulo('Ajuda'), h('div.pn-perguntas', null,
       pergunta('Por que às vezes preciso confirmar no GitHub?',
-        'Vaquinha nova, foto, chave PIX, conta da InfinitePay, contatos e dados do site só vão ao ar depois que você confirma na sua conta do GitHub. Assim, mesmo que alguém descubra a senha do painel, não consegue mandar as doações para outra conta.',
+        'Vaquinha nova, foto, chave PIX, conta do PIX automático, contatos e dados do site só vão ao ar depois que você confirma na sua conta do GitHub. Assim, mesmo que alguém descubra a senha do painel, não consegue mandar as doações para outra conta.',
         'Atualizar valor, corrigir texto, encerrar e apagar não pedem confirmação.',
         'Leia a lista antes de confirmar. Se tiver alguma coisa que você não fez, **não confirme**: volte ao painel e toque em **Não fui eu, ou desisti**.'),
-      pergunta('Como recebo pela InfinitePay?',
-        'São dois jeitos, e o dinheiro cai na mesma conta. O site não guarda nem recebe nada.',
-        '**PIX:** cadastre na vaquinha uma chave PIX da sua conta da InfinitePay. A pessoa escolhe o valor, copia o código e paga no app do banco dela. É uma transferência comum.',
-        '**Cartão:** coloque a sua InfiniteTag na vaquinha. A pessoa escolhe o valor no site e paga na página da InfinitePay. O cartão tem taxa: veja a tabela no app.',
-        'O contrato da InfinitePay diz que a página de pagamento é para vender produtos e serviços. **Antes de ligar o cartão, pergunte ao suporte se pode receber doações e guarde a resposta por escrito.** Sem essa autorização, o dinheiro pode ficar preso.',
-        'O site não fica sabendo quanto entrou. Olhe o extrato e digite o total em **Atualizar valor**. Nas vendas da InfinitePay, o número do pedido começa com o nome da vaquinha.'),
+      pergunta('Como funciona o PIX automático?',
+        'A pessoa escolhe o valor, põe o e-mail e paga no app do banco dela. O dinheiro cai na sua conta do Mercado Pago, e o total da vaquinha sobe sozinho. Se você devolver uma doação, ela sai do total.',
+        'Quem faz isso é um servidor pequeno, que fica na sua conta da Cloudflare. Para ver se está tudo certo com ele, abra **PIX automático** no começo do painel.',
+        'O Mercado Pago cobra uma tarifa por PIX recebido. O site mostra o valor cheio de cada doação, antes da tarifa.'),
+      pergunta('E se o PIX automático falhar?',
+        'O site oferece a chave PIX de reserva da vaquinha, se você cadastrou uma. O dinheiro vai direto para essa conta, e o site não fica sabendo: olhe o extrato e use **Somar doação à mão**, nos três pontinhos da vaquinha.'),
       pergunta('Publiquei e o site ainda mostra o antigo',
         'Depois que o quadro disser que está no ar, o seu navegador ainda pode mostrar a página antiga por uns 10 minutos. Abra pelo botão **Ver no site**, que busca a nova.'),
       pergunta('Errei. Como volto atrás?', 'Abra o **Histórico** e escolha uma versão de antes. Serve também para trazer de volta uma vaquinha apagada.'),
@@ -1866,7 +2149,7 @@
         h('p', null, h('code.pn-chave', null, ENDERECO_DO_PAINEL.replace(/^https?:\/\/|\/$/g, ''))),
         h('div.pn-botoes', null, h('button.botao.botao-fantasma', { type: 'button', onclick: (ev) => V.copiar(ENDERECO_DO_PAINEL, ev.currentTarget, 'Endereço copiado!') }, icone('copiar'), h('span', null, 'Copiar o endereço')))),
       pergunta('Cuidado com golpes',
-        'O banco, a InfinitePay, o GitHub e quem fez o site **nunca** pedem a sua chave, a senha do painel ou o código de duas etapas. Quem pedir está tentando roubar o site.',
+        'O banco, o Mercado Pago, a Cloudflare, o GitHub e quem fez o site **nunca** pedem a sua chave, a sua senha ou o código de duas etapas. Quem pedir está tentando roubar o site.',
         'Se alguém mandar mensagem pedindo para trocar a chave PIX ou a conta de uma vaquinha, ligue para a pessoa antes. O WhatsApp dela pode ter sido clonado.'),
       pergunta('O que não devo publicar', 'Endereço, documento, laudo médico e nome completo de crianças. O site é público, e o GitHub guarda as versões antigas: mesmo depois de apagado, dá para achar.')),
       h('div.pn-botoes', null, botao('Tirar o painel deste aparelho', { icone: 'lixeira', onclick: async () => {
@@ -1882,7 +2165,7 @@
 
   // ================================================================ caminho entre as telas
 
-  const TELAS = { inicio: verInicio, nova: () => verFormulario(null), editar: verFormulario, site: verSite, historico: verHistorico, ajuda: verAjuda };
+  const TELAS = { inicio: verInicio, nova: () => verFormulario(null), editar: verFormulario, 'pix-automatico': verPixAutomatico, site: verSite, historico: verHistorico, ajuda: verAjuda };
 
   async function rotear() {
     const vez = ++vezDaTela;
@@ -1919,7 +2202,7 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) conferirTempo(); });
 
   // Só as regras, para os testes. Nada aqui dá acesso à chave.
-  window.Painel = { conferirChave, conferirTag, idDoTitulo, lerInstagram, lerWhatsapp, lerFacebook, lerEmail, trechosSensiveis, vaiPedirConfirmacao, senhaFraca, fotoDeVaquinha: (x) => FOTO_DE_VAQUINHA.test(x) };
+  window.Painel = { conferirChave, lerServidor, idDoTitulo, lerInstagram, lerWhatsapp, lerFacebook, lerEmail, trechosSensiveis, vaiPedirConfirmacao, senhaFraca, fotoDeVaquinha: (x) => FOTO_DE_VAQUINHA.test(x) };
 
   rotear();
 })();

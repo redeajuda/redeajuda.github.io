@@ -266,15 +266,22 @@ canvas.pn-foto-quadro:focus-visible { outline-offset: -4px; border-radius: 16px;
 .pn-forma-corpo { margin: 18px 0 28px; padding-left: 16px; border-left: 3px solid var(--verde-200); }
 .pn-como { margin-bottom: 18px; }
 .pn-como .pn-lista { margin-top: 4px; }
+.pn-opcao:has(input:disabled) { cursor: default; background: var(--areia-50); }
+.pn-ligar { margin: 10px 0 22px; font-size: .95rem; color: var(--tinta-3); }
+.pn-ligar a { font-weight: 650; }
 .pn-chave { display: block; margin-top: 4px; font: .86rem/1.5 var(--mono); color: var(--tinta-2); overflow-wrap: anywhere; }
 .pn-teste { margin: 4px 0 24px; padding: 18px; border: 2px solid var(--verde-200); border-radius: 18px; background: var(--verde-50); }
 .pn-teste h3 { margin-bottom: 6px; font-size: 1.12rem; }
 .pn-teste p { margin: 0 0 4px; color: var(--tinta-2); }
 .pn-teste .pn-botoes { margin: 12px 0; }
-.pn-teste .botao { background: var(--branco); }
+.pn-teste .botao-fantasma { background: var(--branco); }
 .pn-teste details { margin-bottom: 16px; }
 .pn-teste summary, .pn-como summary { min-height: 40px; color: var(--verde-700); font-weight: 600; font-size: .95rem; line-height: 40px; cursor: pointer; }
-.pn-teste .qr { margin: 8px 0; }
+.pn-teste .qr { max-width: 100%; margin: 8px 0; }
+.pn-teste .esperando { background: var(--branco); }
+.pn-teste .esperando p { color: inherit; }
+.pn-teste .esperando + p { margin: 10px 0 0; }
+.pn-teste form .pn-campo { margin-bottom: 0; }
 .pn-frase { margin: -6px 0 0; padding: 12px 15px; border-radius: 12px; background: var(--areia-50); font-size: .95rem; color: var(--tinta-2); overflow-wrap: anywhere; }
 .pn-frase strong { color: var(--tinta); }
 .pn-autorizou { margin: 0 0 18px; padding: 18px 20px; border: 1px solid var(--areia-200); border-radius: 18px; background: var(--branco); }
@@ -285,6 +292,16 @@ canvas.pn-foto-quadro:focus-visible { outline-offset: -4px; border-radius: 16px;
 }
 .pn-rodape-form .botao { flex: 1; min-height: 54px; padding: 0 .9em; }
 .pn-rodape-form .botao-fantasma { background: var(--branco); }
+
+/* ---------------------------------------------------------------- PIX automático */
+
+.pn-bloco > .pn-passos { margin: 0; }
+.pn-checagem { display: grid; gap: 10px; list-style: none; margin: 4px 0 16px; padding: 0; line-height: 1.5; }
+.pn-checagem li { display: flex; gap: 11px; align-items: flex-start; }
+.pn-checagem .icone { flex: none; width: 21px; height: 21px; margin-top: 2px; color: #a87400; }
+.pn-checagem .certo .icone { color: var(--verde-600); }
+.pn-quais { margin: 18px 0 0; padding-top: 16px; border-top: 1px solid var(--areia-200); color: var(--tinta-2); }
+.pn-nas-abertas { margin-top: 18px; }
 
 /* ---------------------------------------------------------------- janelas */
 

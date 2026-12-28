@@ -1,4 +1,4 @@
-/* Site de vaquinhas: PIX copia e cola, QR code, InfinitePay, janela de doação, copiar e compartilhar.
+/* Site de vaquinhas: PIX copia e cola, QR code, PIX automático, total na hora, janela de doação, copiar e compartilhar.
    A política de segurança das páginas (CSP com Trusted Types) proíbe innerHTML e código
    embutido: aqui todo elemento é criado com criar() e textContent. */
 (function () {
@@ -41,7 +41,22 @@
     return p + crc16(p);
   }
 
-  window.Vaquinha = { codigoPix: codigoPix, crc16: crc16 };
+  // O caminho de volta: separa os campos de um código. Devolve null se ele não for um PIX inteiro.
+  function lerCodigo(codigo) {
+    codigo = String(codigo || '').trim();
+    if (codigo.slice(0, 6) !== '000201') return null;
+    var campos = {};
+    for (var i = 0; i < codigo.length;) {
+      var tamanho = Number(codigo.slice(i + 2, i + 4));
+      var valor = codigo.slice(i + 4, i + 4 + tamanho);
+      if (!/^\d{4}$/.test(codigo.slice(i, i + 4)) || valor.length !== tamanho) return null;
+      campos[codigo.slice(i, i + 2)] = valor;
+      i += 4 + tamanho;
+    }
+    return (campos['63'] || '').toUpperCase() === crc16(codigo.slice(0, -4)) ? campos : null;
+  }
+
+  window.Vaquinha = { codigoPix: codigoPix, crc16: crc16, lerCodigo: lerCodigo };
 
   // ---------- ajudantes ----------
   function cada(seletor, raiz, fn) {
@@ -140,21 +155,6 @@
     copiar(texto.trim(), botao, botao.getAttribute('data-copiado'));
   });
 
-  // ---------- volta da InfinitePay ----------
-  // Depois de pagar, a pessoa volta para cá com os dados do pagamento no endereço da página. Eles são lidos e tirados
-  // dali antes de tudo: não ficam no histórico do navegador, no link de compartilhar nem no Pixel da Meta.
-  var volta = null;
-  if (/[?&]transaction_nsu=/.test(location.search)) {
-    var busca = new URLSearchParams(location.search);
-    volta = {};
-    ['order_nsu', 'transaction_nsu', 'slug', 'receipt_url', 'capture_method'].forEach(function (nome) {
-      volta[nome] = busca.get(nome) || '';
-      busca.delete(nome);
-    });
-    var sobra = busca.toString();
-    history.replaceState(null, '', location.pathname + (sobra ? '?' + sobra : '') + location.hash);
-  }
-
   // ---------- compartilhar ----------
   var principal = document.querySelector('[data-titulo]');
   var urlPagina = (principal && principal.getAttribute('data-url')) || location.href.split('#')[0];
@@ -211,28 +211,99 @@
     document.body.insertBefore(alerta, document.body.firstChild);
   }
 
-  // ---------- InfinitePay ----------
-  // Não tem senha nem chave: basta dizer a conta (InfiniteTag), o valor e o nome da vaquinha, e ela devolve o
-  // endereço da página de pagamento.
-  var API_DA_INFINITEPAY = 'https://api.checkout.infinitepay.io';
+  // ---------- servidor de pagamentos ----------
+  // É ele que faz o PIX automático, confere se foi pago e soma o total (servidor/pagamentos.js). O endereço vem na
+  // página, e a política de segurança dela não deixa falar com nenhum outro.
+  var etiquetaServidor = bloqueado ? null : document.querySelector('meta[name="servidor-de-pagamentos"]');
+  var servidor = etiquetaServidor ? etiquetaServidor.getAttribute('content') : '';
 
-  function pedirInfinitePay(caminho, dados) {
-    return new Promise(function (responder) {
-      var parar = new AbortController();
-      setTimeout(function () { parar.abort(); }, 20000);
-      responder(fetch(API_DA_INFINITEPAY + caminho, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(dados),
-        credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', signal: parar.signal
-      }).then(function (r) { return r.json(); }));
+  // Devolve os dados. Se o servidor recusar, falha com o código do motivo; se ele não responder, com "sem-resposta".
+  function pedirAoServidor(endereco, caminho, dados) {
+    var parar = new AbortController();
+    var relogio = setTimeout(function () { parar.abort(); }, 30000);
+    return fetch(endereco + caminho, {
+      method: dados ? 'POST' : 'GET', body: dados ? JSON.stringify(dados) : undefined,
+      credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', signal: parar.signal
+    }).then(function (r) { return r.json(); }).catch(function () { return { erro: 'sem-resposta' }; }).then(function (r) {
+      clearTimeout(relogio);
+      if (!r || r.erro) throw new Error((r && r.erro) || 'sem-resposta');
+      return r;
     });
   }
 
-  // Devolve o endereço só se ele for da própria InfinitePay. Qualquer outro vira ''.
-  function daInfinitePay(endereco) {
-    try {
-      var u = new URL(endereco);
-      return u.protocol === 'https:' && !u.username && !u.port && /(^|\.)infinitepay\.(io|com\.br)$/.test(u.hostname) ? u.href : '';
-    } catch (err) { return ''; }
+  // ---------- total na hora ----------
+  // A página já vem com o total da última publicação. Aqui ele vira o do momento, nos lugares que o gerador marcou
+  // (veja ao_vivo, no gerar.py). Os pares são [centavos, doações].
+  var totais = {};
+
+  function lerPar(el, nome) { return el.getAttribute(nome).split(' ').map(Number); }
+
+  function mostrarTotais(novos) {
+    Object.keys(novos).forEach(function (id) {
+      var par = novos[id];
+      if (Array.isArray(par) && par.length === 2 && par.every(function (n) { return Number.isSafeInteger(n) && n >= 0; })) totais[id] = par;
+    });
+    var somados = {};
+    cada('[data-total-de]', document, function (el) {
+      var id = el.getAttribute('data-total-de');
+      somados[id] = totais[id] || lerPar(el, 'data-somado');
+      var porFora = lerPar(el, 'data-por-fora');
+      mostrarTotal(el, porFora[0] + somados[id][0], porFora[1] + somados[id][1]);
+    });
+    cada('[data-somar]', document, function (el) {
+      var soma = lerPar(el, 'data-por-fora');
+      Object.keys(somados).forEach(function (id) { soma[0] += somados[id][0]; soma[1] += somados[id][1]; });
+      cada('[data-n="soma"]', el, function (n) {
+        n.hidden = !soma[0];
+        n.querySelector('dd').textContent = 'R$\u00a0' + Math.floor(soma[0] / 100).toLocaleString('pt-BR');
+      });
+      cada('[data-n="soma-doacoes"]', el, function (n) {
+        n.hidden = !soma[1];
+        n.querySelector('dd').textContent = soma[1].toLocaleString('pt-BR');
+        n.querySelector('dt').textContent = soma[1] === 1 ? 'doação recebida' : 'doações recebidas';
+      });
+    });
+  }
+
+  function mostrarTotal(el, centavos, doacoes) {
+    var meta = Number(el.getAttribute('data-meta'));
+    var parte = centavos / meta * 100;
+    var parteEscrita = parte.toFixed(1).replace(/\.0$/, '').replace('.', ',') + '%';
+    var textos = {
+      valor: reais(centavos / 100),
+      parte: parteEscrita,
+      resumo: 'de ' + reais(meta / 100) + ' · ' + parteEscrita,
+      doacoes: doacoes.toLocaleString('pt-BR') + (doacoes === 1 ? ' doação' : ' doações')
+    };
+    var esconder = { doacoes: !doacoes, falta: centavos >= meta, atingida: centavos < meta, antes: true, agora: false };
+    cada('[data-n]', el, function (n) {
+      var nome = n.getAttribute('data-n');
+      if (nome in textos) n.textContent = textos[nome];
+      if (nome in esconder) n.hidden = esconder[nome];
+      if (nome === 'falta') n.querySelector('strong').textContent = reais(Math.max(0, meta - centavos) / 100);
+    });
+    cada('[role="progressbar"]', el, function (barra) {
+      var largura = Math.min(100, parte);
+      barra.setAttribute('aria-valuenow', largura.toFixed(0));
+      barra.firstElementChild.className = 'w-' + (largura > 0 ? Math.max(1, Math.round(largura)) : 0);
+    });
+  }
+
+  var totaisPedidos = 0;
+  function pedirTotais(insistir) {
+    totaisPedidos = Date.now();
+    pedirAoServidor(servidor, '/totais').then(function (r) {
+      mostrarTotais(r.totais || {});
+      // Fazia tempo que ninguém visitava o site: o servidor está conferindo agora o que chegou nesse meio-tempo.
+      if (r.atrasado && insistir) setTimeout(function () { pedirTotais(false); }, 4000);
+    }).catch(function () { /* fica o total da última publicação, com a data dele */ });
+  }
+
+  if (servidor && document.querySelector('[data-total-de]')) {
+    pedirTotais(true);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && Date.now() - totaisPedidos > 5 * 60000) pedirTotais(true);
+    });
   }
 
   // ---------- Pixel da Meta: só liga depois que a pessoa aceita (LGPD) ----------
@@ -394,20 +465,21 @@
     var dica = d.querySelector('[data-dica]');
     var dicaPadrao = dica ? dica.textContent : '';
     var caixa = d.querySelector('.dialogo-caixa');
-    var temPix = d.hasAttribute('data-chave');
-    var conta = d.getAttribute('data-infinitepay');
-    var recado = d.querySelector('[data-recado]');
-    var recadoPadrao = recado.textContent;
-    var comprovante = d.querySelector('[data-comprovante]');
+    var automatico = !!servidor && d.hasAttribute('data-automatico');
     var valorAtual = 0;
+    var etapaAtual = '';
+
+    function estaAberta() { return d.hasAttribute('open'); }
+    function daEtapa(nome) { return d.querySelector('[data-etapa="' + nome + '"]'); }
 
     function mostrarEtapa(nome) {
+      etapaAtual = nome;
+      if (nome === 'valor') desistirDoPedido();
       cada('[data-etapa]', d, function (etapa) {
         etapa.hidden = etapa.getAttribute('data-etapa') !== nome;
       });
       if (caixa) caixa.scrollTop = 0;
-      var titulo = d.querySelector('[data-etapa="' + nome + '"] [data-foco]');
-      if (titulo && d.open) titulo.focus({ preventScroll: true });
+      if (estaAberta()) daEtapa(nome).querySelector('[data-foco]').focus({ preventScroll: true });
     }
 
     function limparErro() {
@@ -427,7 +499,7 @@
     function abrir() {
       limparErro();
       if (campoOutro) campoOutro.value = '';
-      mostrarEtapa('valor');
+      mostrarEtapa(doacao ? 'pix-automatico' : 'valor');
       if (suportaDialog) {
         if (!d.open) d.showModal();
       } else {
@@ -435,10 +507,12 @@
         d.classList.add('sem-suporte');
       }
       document.documentElement.classList.add('travado');
+      guardarDoacao();
     }
 
     function aoFechar() {
       document.documentElement.classList.remove('travado');
+      guardarDoacao();
       if (location.hash === '#doar' && window.history && history.replaceState) {
         history.replaceState(null, '', location.pathname + location.search);
       }
@@ -477,37 +551,44 @@
       medir('Donate', { value: valorAtual, currency: 'BRL', content_ids: [idCampanha] });
     }
 
-    // Com o valor escolhido, vai para o pagamento. Se há duas formas, pergunta antes qual delas.
+    function mostrarValor() {
+      cada('[data-valor-escolhido]', d, function (el) { el.textContent = reais(valorAtual); });
+    }
+
     function escolher(valor) {
       valorAtual = valor;
-      cada('[data-valor-escolhido]', d, function (el) { el.textContent = reais(valor); });
-      ir(temPix && conta ? 'forma' : temPix ? 'pix' : 'infinitepay');
+      mostrarValor();
+      ir(automatico ? 'email' : 'pix');
     }
 
     function ir(etapa) {
       if (etapa === 'pix') gerarPix();
-      if (etapa === 'infinitepay') erroDoPagamento.hidden = true;
-      if (etapa === 'obrigado') {    // "Já fiz o PIX" é o que a pessoa diz, não a confirmação do banco
-        recado.textContent = recadoPadrao;
-        if (comprovante) comprovante.hidden = true;
-        medirDoacao();
-      }
-      mostrarEtapa(etapa);
+      if (etapa === 'email') semPix.hidden = true;
+      if (etapa === 'obrigado') agradecer('a-conferir');     // "Já fiz o PIX" é o que a pessoa diz, não a confirmação do banco
+      else mostrarEtapa(etapa);
     }
 
+    function agradecer(recado) {
+      cada('[data-recado]', d, function (el) { el.hidden = el.getAttribute('data-recado') !== recado; });
+      medirDoacao();
+      mostrarEtapa('obrigado');
+    }
+
+    function mostrarCodigo(etapa, codigo) {
+      etapa.querySelector('[data-copiaecola]').value = codigo;
+      var qr = etapa.querySelector('[data-qr]');
+      qr.setAttribute('aria-label', 'QR code do PIX de ' + reais(valorAtual));
+      etapa.querySelector('[data-qr-bloco]').hidden = !desenharQr(qr, codigo);
+    }
+
+    // PIX comum: o código é montado aqui mesmo, com a chave da vaquinha.
     function gerarPix() {
-      var codigo = codigoPix({
+      mostrarCodigo(daEtapa('pix'), codigoPix({
         chave: d.getAttribute('data-chave'),
         titular: d.getAttribute('data-titular'),
         cidade: d.getAttribute('data-cidade'),
         valor: valorAtual
-      });
-      d.querySelector('[data-copiaecola]').value = codigo;
-      var qr = d.querySelector('[data-qr]');
-      var temQr = desenharQr(qr, codigo);
-      qr.setAttribute('aria-label', 'QR code do PIX de ' + reais(valorAtual));
-      var blocoQr = d.querySelector('[data-qr-bloco]');
-      if (blocoQr) blocoQr.hidden = !temQr;
+      }));
       medirPagamento();
     }
 
@@ -537,73 +618,207 @@
       });
     }
 
-    // Cria o pagamento na InfinitePay com o valor escolhido e abre a página dela nesta mesma aba.
-    var inicioDoPedido = idCampanha.slice(0, 30) + '-';     // aparece nas vendas da InfinitePay: diz de qual vaquinha é
-    var botaoPagar = d.querySelector('[data-pagar]');
-    var erroDoPagamento = d.querySelector('[data-erro-do-pagamento]');
+    // ---- PIX automático: o servidor faz o código e avisa quando o dinheiro chega
+    var doacao = null;                 // o PIX que está esperando o pagamento: { chave, codigo, valor, desde }
+    var GUARDADA = 'vaquinhas-doacao-' + idCampanha;
+    var semPix = d.querySelector('[data-sem-pix]');
+    var LIMITE_DA_ESPERA = 30 * 60000;
+    var ESPERANDO = ['Esperando o pagamento…', 'Depois de pagar, volte para esta página: a confirmação aparece sozinha.'];
+    var relogio, comecou = 0, falhas = 0, pedido = 0;
+
+    // No celular, a página pode ser recarregada enquanto a pessoa paga no app do banco. Por isso o PIX fica guardado
+    // nesta aba, só até ser pago ou a aba fechar.
+    function guardarDoacao() {
+      if (!automatico) return;
+      try {
+        if (doacao) sessionStorage.setItem(GUARDADA, JSON.stringify({ doacao: doacao, aberta: estaAberta() }));
+        else sessionStorage.removeItem(GUARDADA);
+      } catch (err) { /* sem armazenamento: só não continua depois de recarregar */ }
+    }
+
+    function guardadaAntes() {
+      try {
+        var g = JSON.parse(sessionStorage.getItem(GUARDADA));
+        return g && /^v[a-z2-9]{11}$/.test(g.doacao.chave) && confere(g.doacao.codigo, g.doacao.valor) &&
+          Date.now() - g.doacao.desde < 12 * 3600000 ? g : null;
+      } catch (err) { return null; }
+    }
+
+    // O código que chegou é um PIX inteiro, e do valor escolhido?
+    function confere(codigo, centavos) {
+      var campos = lerCodigo(codigo);
+      return !!campos && Math.round(Number(campos['54']) * 100) === centavos;
+    }
+
+    function mostrarDoacao(nova) {
+      doacao = nova;
+      valorAtual = doacao.valor / 100;
+      mostrarValor();
+      mostrarCodigo(daEtapa('pix-automatico'), doacao.codigo);
+      situacao(ESPERANDO[0], ESPERANDO[1]);
+      comecou = Date.now();
+      falhas = 0;
+      agendar();
+    }
+
+    function situacao(titulo, texto, parou) {
+      d.querySelector('[data-esperando]').classList.toggle('parado', !!parou);
+      d.querySelector('[data-esperando-titulo]').textContent = titulo;
+      d.querySelector('[data-esperando-texto]').textContent = texto;
+    }
+
+    // Pergunta de poucos em poucos segundos no começo e mais devagar depois. Com a página escondida (a pessoa está no
+    // app do banco), não pergunta; na volta, pergunta na hora.
+    function agendar() {
+      clearTimeout(relogio);
+      var passou = Date.now() - comecou;
+      if (!doacao || document.hidden) return;
+      if (passou > LIMITE_DA_ESPERA) {
+        situacao('Ainda não chegou', 'Já pagou? Toque em “Já paguei” para conferir de novo.', true);
+        return;
+      }
+      relogio = setTimeout(conferir, passou < 60000 ? 3000 : passou < 300000 ? 5000 : 15000);
+    }
+
+    function conferir() {
+      clearTimeout(relogio);
+      var esta = doacao;
+      if (!esta) return Promise.resolve('');
+      return pedirAoServidor(servidor, '/doacao/' + esta.chave).then(function (r) {
+        if (doacao !== esta) return '';
+        if (falhas >= 3) situacao(ESPERANDO[0], ESPERANDO[1]);
+        falhas = 0;
+        if (r.estado === 'pago') confirmada(r);
+        else if (r.estado === 'vencido' || r.estado === 'devolvido') encerrada(r.estado);
+        else agendar();
+        return r.estado;
+      }).catch(function () {
+        if (doacao !== esta) return '';
+        falhas += 1;
+        if (falhas === 3) situacao('Sem resposta agora', 'Pode pagar normalmente: a doação entra no total mesmo com esta página fechada.');
+        agendar();
+        return 'sem-resposta';
+      });
+    }
+
+    function confirmada(r) {
+      doacao = null;
+      guardarDoacao();
+      valorAtual = r.valor / 100;
+      if (r.total) {
+        var novos = {};
+        novos[idCampanha] = r.total;
+        mostrarTotais(novos);
+      }
+      d.querySelector('[data-valor-confirmado]').textContent = reais(valorAtual);
+      agradecer('confirmada');
+      if (!estaAberta()) avisar('A sua doação de ' + reais(valorAtual) + ' foi confirmada. Muito obrigado!');
+    }
+
+    function encerrada(estado) {
+      doacao = null;
+      guardarDoacao();
+      if (etapaAtual !== 'pix-automatico') return;
+      explicar(estado === 'vencido' ? 'Este PIX venceu sem pagamento. Gere outro para doar.' : 'Este pagamento foi devolvido para a sua conta.', false);
+      mostrarEtapa('email');
+    }
+
+    function explicar(motivo, comReserva) {
+      semPix.querySelector('[data-sem-pix-motivo]').textContent = motivo;
+      cada('[data-reserva]', semPix, function (el) { el.hidden = !comReserva; });
+      semPix.hidden = false;
+    }
+
+    var MOTIVOS = {
+      valor: 'Este valor não foi aceito. Toque em “Mudar valor” e escolha outro.',
+      encerrada: 'Esta vaquinha não está recebendo doações agora. Se ela acabou de abrir, tente de novo em alguns minutos.',
+      muitos: 'Muita gente está doando ao mesmo tempo. Espere um minuto e tente de novo.',
+      'sem-resposta': 'O servidor de pagamentos não respondeu. Confira a sua internet e tente de novo.'
+    };
+
+    var formEmail = d.querySelector('[data-gerar-pix]');
+    var botaoGerar = formEmail && formEmail.querySelector('[type="submit"]');
 
     function ocupar(sim) {
-      botaoPagar.disabled = sim;
-      botaoPagar.querySelector('span').textContent = sim ? 'Abrindo a InfinitePay…' : 'Ir para o pagamento';
+      botaoGerar.disabled = sim;
+      botaoGerar.querySelector('span').textContent = sim ? 'Gerando o PIX…' : 'Gerar o PIX';
     }
 
-    function pagar() {
-      erroDoPagamento.hidden = true;
-      ocupar(true);
-      medirPagamento();
-      var sorteio = Array.prototype.map.call(crypto.getRandomValues(new Uint8Array(6)), function (b) { return ('0' + b.toString(16)).slice(-2); });
-      var pedido = {
-        handle: conta,
-        order_nsu: inicioDoPedido + sorteio.join(''),
-        items: [{ quantity: 1, price: Math.round(valorAtual * 100), description: ('Doação: ' + tituloPagina).slice(0, 100) }]
+    // A pessoa voltou para escolher outro valor: o PIX que ainda estava sendo feito não serve mais.
+    function desistirDoPedido() {
+      pedido += 1;
+      if (botaoGerar) ocupar(false);
+    }
+
+    if (automatico) {
+      var campoEmail = formEmail.elements.email;
+      var dicaEmail = d.querySelector('[data-dica-email]');
+      var dicaEmailPadrao = dicaEmail.textContent;
+      var botaoPaguei = d.querySelector('[data-ja-paguei]');
+
+      var acertarEmail = function (erro) {
+        dicaEmail.textContent = erro || dicaEmailPadrao;
+        dicaEmail.classList.toggle('erro', !!erro);
+        if (erro) { campoEmail.setAttribute('aria-invalid', 'true'); campoEmail.focus(); } else campoEmail.removeAttribute('aria-invalid');
       };
-      if (location.protocol === 'https:') pedido.redirect_url = location.origin + location.pathname;
-      pedirInfinitePay('/links', pedido).then(function (r) {
-        var destino = daInfinitePay(r && r.url);
-        if (!destino) throw new Error('a InfinitePay não devolveu a página de pagamento');
-        location.assign(destino);
-        // No celular pode abrir o app da InfinitePay, e esta página continua aqui: o botão volta a funcionar.
-        setTimeout(function () { ocupar(false); }, 4000);
-      }).catch(function () {
-        ocupar(false);
-        erroDoPagamento.textContent = 'A página da InfinitePay não abriu. Tente de novo' + (temPix ? ' ou doe por PIX.' : ' daqui a pouco.');
-        erroDoPagamento.hidden = false;
-      });
-    }
-    if (botaoPagar) botaoPagar.addEventListener('click', pagar);
+      campoEmail.addEventListener('input', function () { if (dicaEmail.classList.contains('erro')) acertarEmail(''); });
 
-    // Quem volta só vê o agradecimento se a própria InfinitePay disser que o pagamento foi feito.
-    function conferirVolta(tentativas) {
-      return pedirInfinitePay('/payment_check', {
-        handle: conta, order_nsu: volta.order_nsu, transaction_nsu: volta.transaction_nsu, slug: volta.slug
-      }).then(function (r) {
-        if (r && r.success === true && r.paid === true && r.amount > 0) return r.amount / 100;
-        if (tentativas < 2) throw new Error('a InfinitePay não confirmou');
-        return new Promise(function (ok) { setTimeout(ok, 2500); }).then(function () { return conferirVolta(tentativas - 1); });
+      formEmail.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        if (botaoGerar.disabled) return;
+        var email = campoEmail.value.trim();
+        semPix.hidden = true;
+        if (!/^[^\s@"'<>(),;:\\[\]]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(email)) {
+          acertarEmail(email ? 'Confira o e-mail: ele precisa ser como nome@exemplo.com.' : 'Digite o seu e-mail.');
+          return;
+        }
+        acertarEmail('');
+        ocupar(true);
+        var centavos = Math.round(valorAtual * 100);
+        var este = ++pedido;
+        pedirAoServidor(servidor, '/doar', { vaquinha: idCampanha, valor: centavos, email: email }).then(function (r) {
+          if (este !== pedido) return;
+          ocupar(false);
+          if (!confere(r.codigo, centavos)) throw new Error('indisponivel');
+          mostrarDoacao({ chave: r.chave, codigo: r.codigo, valor: centavos, desde: Date.now() });
+          mostrarEtapa('pix-automatico');
+          guardarDoacao();
+          medirPagamento();
+        }).catch(function (erro) {
+          if (este !== pedido) return;
+          ocupar(false);
+          if (erro.message === 'email') acertarEmail('O Mercado Pago não aceitou este e-mail. Confira ou use outro.');
+          else explicar(MOTIVOS[erro.message] || 'Não deu para gerar o PIX agora. Tente de novo daqui a pouco.', erro.message !== 'encerrada' && erro.message !== 'valor');
+        });
       });
+
+      botaoPaguei.addEventListener('click', function () {
+        botaoPaguei.disabled = true;
+        situacao('Conferindo…', 'Perguntando ao Mercado Pago se o pagamento chegou.');
+        comecou = Date.now();
+        conferir().then(function (estado) {
+          botaoPaguei.disabled = false;
+          if (estado === 'esperando') situacao('Ainda não chegou', 'O banco pode levar alguns segundos. Se o app já mostrou o comprovante, está tudo certo: a doação entra no total mesmo com esta página fechada.');
+          else if (estado === 'sem-resposta') situacao('Sem resposta agora', 'Se o app do banco já mostrou o comprovante, está tudo certo: a doação entra no total mesmo com esta página fechada.');
+        });
+      });
+
+      var voltou = function () {
+        if (document.hidden) { clearTimeout(relogio); return; }
+        if (doacao) { comecou = Date.now(); conferir(); }
+      };
+      document.addEventListener('visibilitychange', voltou);
+      window.addEventListener('pageshow', function (ev) { if (ev.persisted) voltou(); });
+
+      var antes = guardadaAntes();
+      if (antes) {
+        mostrarDoacao(antes.doacao);
+        if (antes.aberta) abrir();
+        conferir();
+      }
     }
 
-    if (volta && conta && volta.order_nsu.indexOf(inicioDoPedido) === 0) {
-      abrir();
-      mostrarEtapa('volta');
-      conferirVolta(3).then(function (valor) {
-        valorAtual = valor;
-        medirDoacao();
-        var confirmada = 'A InfinitePay confirmou a sua doação de ' + reais(valor) + '.';
-        if (!d.open) { avisar(confirmada + ' Muito obrigado!'); return; }
-        recado.textContent = confirmada + ' Ela';
-        var link = daInfinitePay(volta.receipt_url);
-        if (link) comprovante.querySelector('a').href = link;
-        comprovante.hidden = !link;
-        mostrarEtapa('obrigado');
-      }).catch(function () {
-        d.querySelector('[data-volta-titulo]').textContent = 'Ainda sem confirmação';
-        d.querySelector('[data-volta-texto]').textContent = 'A InfinitePay ainda não confirmou o pagamento. Se ele saiu da ' +
-          'sua conta, está tudo certo: a doação entra no total depois da conferência no extrato.';
-      });
-    } else if (location.hash === '#doar') {
-      abrir();
-    }
+    if (location.hash === '#doar' && !estaAberta()) abrir();
   }
 
   // ---------- barra fixa do celular: some quando o botão principal está à vista ----------
@@ -630,6 +845,6 @@
   // O painel do cliente (painel.js) usa estas mesmas funções, para cada coisa ser feita num lugar só.
   Object.assign(window.Vaquinha, {
     desenharQr: desenharQr, copiar: copiar, avisar: avisar, lerValor: lerValor, reais: reais, bloqueado: bloqueado,
-    pedirInfinitePay: pedirInfinitePay, daInfinitePay: daInfinitePay
+    pedirAoServidor: pedirAoServidor
   });
 })();
