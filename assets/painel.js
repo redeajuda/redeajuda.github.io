@@ -20,6 +20,7 @@
   const API = tela.dataset.api || 'https://api.github.com';
   const GITHUB = tela.dataset.github || 'https://github.com';
   const PAGAMENTOS = tela.dataset.pagamentos || '';      // vazio: o servidor que está nos dados do site
+  const SERVIDOR_MONTADO = 'https://pagamentos.redeajuda.workers.dev';      // já criado na Cloudflare de quem recebe: vem preenchido
   const VERSAO_DA_API = '2026-03-10';
   const RAMO = 'main';
   const DADOS = 'dados/campanhas.json';
@@ -1804,7 +1805,8 @@
   function checagem(s) {
     const linhas = [
       [s.banco, s.banco ? 'Banco de dados ligado.' : 'Falta o banco de dados. Na Cloudflare, ele entra em Bindings, com o nome BANCO.'],
-      [s.token === 'ok', { ok: 'Chave do Mercado Pago aceita.', falta: 'Falta a chave do Mercado Pago. Na Cloudflare, é o Secret MP_TOKEN.',
+      [s.token === 'ok', { ok: 'Chave do Mercado Pago aceita.', falta: 'Falta colar o Access Token do Mercado Pago. Na Cloudflare, é o Secret MP_TOKEN.',
+        publica: 'Foi colada a Public Key no lugar do Access Token. Troque o Secret MP_TOKEN pelo Access Token de produção.',
         teste: 'A chave do Mercado Pago é a de teste. Troque o Secret MP_TOKEN pelo Access Token de produção.' }[s.token]
         || 'O Mercado Pago não aceitou a chave. Copie de novo o Access Token de produção para o Secret MP_TOKEN.'],
       [s.aviso === 'ok', { ok: 'Avisos do Mercado Pago chegando.', esperando: 'Nenhum aviso do Mercado Pago chegou ainda.',
@@ -1873,11 +1875,12 @@
     };
 
     // ---- 1: o endereço do servidor
-    const endereco = campo('Endereço do servidor', { valor: teste ? teste.servidor : antiga ? antiga.servidor : '', inputmode: 'url', autocapitalize: 'off', spellcheck: 'false',
+    const endereco = campo('Endereço do servidor', { valor: teste ? teste.servidor : antiga ? antiga.servidor : SERVIDOR_MONTADO, inputmode: 'url', autocapitalize: 'off', spellcheck: 'false',
       placeholder: 'https://pagamentos.sua-conta.workers.dev', dica: 'Fica na página do servidor, na Cloudflare, e termina em workers.dev.' });
     const falta = h('div', { role: 'status' });
     const primeira = etapa(1, 'Conecte o servidor',
-      h('p', null, frase('O guia **LIGAR-O-PIX-AUTOMATICO.txt** mostra como criar o servidor e onde está o endereço dele. Se você não recebeu o guia, peça para quem fez o site.')),
+      h('p', null, frase(antiga ? 'O guia **LIGAR-O-PIX-AUTOMATICO.txt** mostra como criar outro servidor e onde está o endereço dele. Se você não recebeu o guia, peça para quem fez o site.'
+        : 'O servidor já está montado, e o endereço dele já está preenchido. Toque em **Conectar** para ver se falta alguma coisa.')),
       h('form', { novalidate: true, onsubmit: conectar }, endereco.el, falta, h('div.pn-botoes', null, botao('Conectar', { type: 'submit', classe: 'botao-cheio' }))));
 
     async function conectar(ev) {
