@@ -41,22 +41,65 @@
     return p + crc16(p);
   }
 
-  // O caminho de volta: separa os campos de um código. Devolve null se ele não for um PIX inteiro.
-  function lerCodigo(codigo) {
-    codigo = String(codigo || '').trim();
-    if (codigo.slice(0, 6) !== '000201') return null;
-    var campos = {};
-    for (var i = 0; i < codigo.length;) {
-      var tamanho = Number(codigo.slice(i + 2, i + 4));
-      var valor = codigo.slice(i + 4, i + 4 + tamanho);
-      if (!/^\d{4}$/.test(codigo.slice(i, i + 4)) || valor.length !== tamanho) return null;
-      campos[codigo.slice(i, i + 2)] = valor;
-      i += 4 + tamanho;
-    }
-    return (campos['63'] || '').toUpperCase() === crc16(codigo.slice(0, -4)) ? campos : null;
+  // Cada letra vira os bytes que ela ocupa. Só faz diferença num texto com acento.
+  function emBytes(texto) {
+    return Array.prototype.map.call(new TextEncoder().encode(texto), function (b) { return String.fromCharCode(b); }).join('');
   }
 
-  window.Vaquinha = { codigoPix: codigoPix, crc16: crc16, lerCodigo: lerCodigo };
+  // Separa os campos de um código, ou de um pedaço dele. Devolve null se algum estiver quebrado ou repetido.
+  function separar(texto) {
+    var campos = {};
+    for (var i = 0; i < texto.length;) {
+      var id = texto.slice(i, i + 2), tamanho = Number(texto.slice(i + 2, i + 4));
+      var valor = texto.slice(i + 4, i + 4 + tamanho);
+      if (!/^\d{4}$/.test(texto.slice(i, i + 4)) || valor.length !== tamanho || campos[id] !== undefined) return null;
+      campos[id] = valor;
+      i += 4 + tamanho;
+    }
+    return campos;
+  }
+
+  // O caminho de volta: os campos de um código. Devolve null se ele não for um PIX inteiro. Num nome com acento, há quem
+  // conte letras e há quem conte bytes: valem os dois jeitos.
+  function lerCodigo(codigo) {
+    codigo = String(codigo || '').trim();
+    if (!/^000201.+6304[0-9A-F]{4}$/i.test(codigo)) return null;
+    var bytes = emBytes(codigo), fim = codigo.slice(-4).toUpperCase();
+    if (crc16(codigo.slice(0, -4)) !== fim && crc16(bytes.slice(0, -4)) !== fim) return null;
+    return separar(codigo) || separar(bytes);
+  }
+
+  // A chave PIX que recebe o dinheiro, ou '' se não der para ter certeza. Dentro de um código cabem outros destinos, uma
+  // cobrança que se repete e até um endereço que o banco consulta na hora: com qualquer um deles, a resposta é ''.
+  function chaveDosCampos(campos) {
+    var chave = '';
+    for (var id in campos) {
+      if (id < '02' || (id > '51' && id < '64')) continue;       // versão, valor, nome, cidade: não dizem para onde vai
+      var conta = separar(campos[id]);
+      if (chave || !conta || String(conta['00']).toLowerCase() !== 'br.gov.bcb.pix' || !conta['01']) return '';
+      if (Object.keys(conta).some(function (n) { return n > '02'; })) return '';
+      chave = conta['01'].trim().toLowerCase();
+    }
+    return chave;
+  }
+  function chaveDoCodigo(codigo) {
+    var campos = lerCodigo(codigo);
+    var outra = campos && separar(emBytes(String(codigo).trim()));
+    var chave = campos ? chaveDosCampos(campos) : '';
+    return outra && chaveDosCampos(outra) !== chave ? '' : chave;
+  }
+
+  // O selo é a impressão digital da chave PIX: dá para conferir o destino sem escrever a chave no site. A mesma conta está
+  // em servidor/pagamentos.js e em ferramentas/monitor.py.
+  function seloDoCodigo(codigo) {
+    var chave = chaveDoCodigo(codigo);
+    if (!chave) return Promise.resolve('');
+    return crypto.subtle.digest('SHA-256', new TextEncoder().encode('chave PIX ' + chave)).then(function (resumo) {
+      return Array.prototype.map.call(new Uint8Array(resumo), function (b) { return b.toString(16).padStart(2, '0'); }).join('').slice(0, 32);
+    });
+  }
+
+  window.Vaquinha = { codigoPix: codigoPix, crc16: crc16, lerCodigo: lerCodigo, chaveDoCodigo: chaveDoCodigo, seloDoCodigo: seloDoCodigo };
 
   // ---------- ajudantes ----------
   function cada(seletor, raiz, fn) {
@@ -216,6 +259,8 @@
   // página, e a política de segurança dela não deixa falar com nenhum outro.
   var etiquetaServidor = bloqueado ? null : document.querySelector('meta[name="servidor-de-pagamentos"]');
   var servidor = etiquetaServidor ? etiquetaServidor.getAttribute('content') : '';
+  // As chaves PIX que podem receber por ele, conferidas no teste do painel. Vazio: o destino não está travado.
+  var selosPix = etiquetaServidor ? (etiquetaServidor.getAttribute('data-selos-pix') || '').split(' ').filter(Boolean) : [];
 
   // Devolve os dados. Se o servidor recusar, falha com o código do motivo; se ele não responder, com "sem-resposta".
   function pedirAoServidor(endereco, caminho, dados) {
@@ -426,7 +471,7 @@
     if (typeof window.qrcode !== 'function') return false;
     try {
       var q = window.qrcode(0, 'M');
-      q.addData(codigo);
+      q.addData(emBytes(codigo));
       q.make();
       var n = q.getModuleCount();
       var desenho = '';
@@ -639,15 +684,22 @@
     function guardadaAntes() {
       try {
         var g = JSON.parse(sessionStorage.getItem(GUARDADA));
-        return g && /^v[a-z2-9]{11}$/.test(g.doacao.chave) && confere(g.doacao.codigo, g.doacao.valor) &&
-          Date.now() - g.doacao.desde < 12 * 3600000 ? g : null;
-      } catch (err) { return null; }
+        if (/^v[a-z2-9]{11}$/.test(g.doacao.chave) && Date.now() - g.doacao.desde < 12 * 3600000) {
+          return confere(g.doacao.codigo, g.doacao.valor).then(function () { return g; }, function () { return null; });
+        }
+      } catch (err) { /* não há nada guardado */ }
+      return Promise.resolve(null);
     }
 
-    // O código que chegou é um PIX inteiro, e do valor escolhido?
+    // O código que chegou é um PIX inteiro, do valor escolhido e para a chave conferida no teste do painel? Sem a última
+    // pergunta, quem invadisse o servidor de pagamentos mandaria as doações para outra conta sem ninguém ver.
     function confere(codigo, centavos) {
       var campos = lerCodigo(codigo);
-      return !!campos && Math.round(Number(campos['54']) * 100) === centavos;
+      if (!campos || Math.round(Number(campos['54']) * 100) !== centavos) return Promise.reject(new Error('indisponivel'));
+      if (!selosPix.length) return Promise.resolve();
+      return seloDoCodigo(codigo).then(function (selo) {
+        if (selosPix.indexOf(selo) < 0) throw new Error('destino');
+      });
     }
 
     function mostrarDoacao(nova) {
@@ -733,6 +785,7 @@
       valor: 'Este valor não foi aceito. Toque em “Mudar valor” e escolha outro.',
       encerrada: 'Esta vaquinha não está recebendo doações agora. Se ela acabou de abrir, tente de novo em alguns minutos.',
       muitos: 'Muita gente está doando ao mesmo tempo. Espere um minuto e tente de novo.',
+      destino: 'Este PIX não passou na conferência de segurança do site, e por isso o código não aparece. Nada saiu da sua conta.',
       'sem-resposta': 'O servidor de pagamentos não respondeu. Confira a sua internet e tente de novo.'
     };
 
@@ -777,9 +830,10 @@
         var centavos = Math.round(valorAtual * 100);
         var este = ++pedido;
         pedirAoServidor(servidor, '/doar', { vaquinha: idCampanha, valor: centavos, email: email }).then(function (r) {
+          return confere(r.codigo, centavos).then(function () { return r; });
+        }).then(function (r) {
           if (este !== pedido) return;
           ocupar(false);
-          if (!confere(r.codigo, centavos)) throw new Error('indisponivel');
           mostrarDoacao({ chave: r.chave, codigo: r.codigo, valor: centavos, desde: Date.now() });
           mostrarEtapa('pix-automatico');
           guardarDoacao();
@@ -810,12 +864,12 @@
       document.addEventListener('visibilitychange', voltou);
       window.addEventListener('pageshow', function (ev) { if (ev.persisted) voltou(); });
 
-      var antes = guardadaAntes();
-      if (antes) {
+      guardadaAntes().then(function (antes) {
+        if (!antes || doacao) return;
         mostrarDoacao(antes.doacao);
-        if (antes.aberta) abrir();
+        if (antes.aberta || estaAberta()) abrir();
         conferir();
-      }
+      });
     }
 
     if (location.hash === '#doar' && !estaAberta()) abrir();

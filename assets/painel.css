@@ -121,6 +121,9 @@ select.pn-entrada {
 .pn-nota .pn-botoes .botao { margin-top: 0; }
 .pn-nota .botao-fantasma { border-color: rgb(106 74 0 / .3); color: var(--ambar-texto); }
 
+.pn-vigia { display: flex; gap: 9px; align-items: flex-start; margin: 0 0 18px; font-size: .92rem; line-height: 1.5; color: var(--tinta-3); }
+.pn-vigia .icone { flex: none; margin-top: 2px; color: var(--verde-600); }
+
 /* ---------------------------------------------------------------- tela inicial */
 
 .pn-cabeca { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; margin-bottom: 20px; }
@@ -302,6 +305,17 @@ canvas.pn-foto-quadro:focus-visible { outline-offset: -4px; border-radius: 16px;
 .pn-checagem .certo .icone { color: var(--verde-600); }
 .pn-quais { margin: 18px 0 0; padding-top: 16px; border-top: 1px solid var(--areia-200); color: var(--tinta-2); }
 .pn-nas-abertas { margin-top: 18px; }
+.pn-para-onde { margin-bottom: 18px; font-size: .95rem; line-height: 1.55; }
+.pn-para-onde p { margin: 0 0 10px; }
+.pn-para-onde .pn-chave { font-size: .92rem; font-weight: 600; }
+.pn-para-onde .pn-atencao { padding: 11px 13px; border-radius: 12px; background: var(--ambar-100); color: var(--ambar-texto); }
+.pn-para-onde .pn-atencao strong { color: inherit; }
+.pn-trava { margin-bottom: 16px; }
+.pn-trava .pn-certo, .pn-destino .pn-certo { align-items: flex-start; }
+.pn-trava .icone, .pn-destino .pn-certo .icone { flex: none; margin-top: 3px; }
+.pn-trava > p:last-child { margin: 8px 0 0; }
+.pn-vi { margin-bottom: 18px; }
+.pn-vi + .dica { margin: -8px 0 18px; }
 
 /* ---------------------------------------------------------------- janelas */
 

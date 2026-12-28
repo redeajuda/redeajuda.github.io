@@ -238,6 +238,10 @@
   const automatica = (c) => !!c.mercadopago && c.mercadopago.ligado === true;
   // O servidor do PIX automático, a conta em que ele recebe e o nome que o banco mostra. null se ainda não foi ligado.
   const ligacao = (site) => (site.pagamentos && lerServidor(site.pagamentos.servidor) ? site.pagamentos : null);
+  // Os selos das chaves PIX que podem receber, gravados no teste de R$ 1,00. O site recusa PIX para qualquer outra (confere,
+  // no site.js). Para gente, basta o começo do selo: é o que aparece também na confirmação do GitHub.
+  const travados = (p) => (Array.isArray(p.selos_pix) ? p.selos_pix : []);
+  const seloCurto = (selo) => String(selo).slice(0, 8);
   // Para onde vai o dinheiro de uma vaquinha: [conta, de quem é]. Só o que está preenchido certo. Quando há dois, o segundo
   // é a reserva.
   const destinos = (c, site) => [
@@ -278,6 +282,7 @@
     const velhas = new Map(antes.campanhas.map((c) => [c.id, c]));
     const pix = (c) => JSON.stringify(['chave', 'titular', 'cidade'].map((k) => limpo(c.pix && c.pix[k])));
     const conta = (site) => JSON.stringify(['servidor', 'conta', 'titular'].map((k) => limpo(site.pagamentos && site.pagamentos[k])));
+    const trava = (site) => JSON.stringify(site.pagamentos ? travados(site.pagamentos) : []);
     for (const c of depois.campanhas) {
       const velha = velhas.get(c.id);
       if (!velha || ehExemplo(velha) !== ehExemplo(c)) { motivos.add('é uma vaquinha nova'); continue; }
@@ -288,6 +293,7 @@
       if (trechosSensiveis(c).some((f) => !conhecidos.has(f.toLowerCase()))) motivos.add('tem contato ou pagamento no texto');
     }
     if (conta(antes.site) !== conta(depois.site)) motivos.add('muda a conta do PIX automático');
+    if (trava(antes.site) !== trava(depois.site)) motivos.add('muda a trava do PIX automático');
     const campos = Object.keys({ ...antes.site, ...depois.site }).filter((k) => k !== 'pagamentos');
     if (campos.some((k) => JSON.stringify(antes.site[k] || '') !== JSON.stringify(depois.site[k] || ''))) motivos.add('muda os dados do site');
     return [...motivos];
@@ -300,6 +306,10 @@
   const ERROS_DE_SENHA = 'painel-erros';
   const RASCUNHOS = 'painel-rascunhos';
   const VOLTAS = 600000;
+  const SENHAS_COMUNS = new RegExp('^((minha|nova|a|o)?(senha|chave|mudar|trocar|teste|admin|administrador|painel|site|github|vaquinhas?|doacao|doacoes|doar|ajuda|pix|mercadopago'
+    + '|brasil|deus|jesus|jesuscristo|deusefiel|deusnocomando|amor|(eu)?teamo|familia|felicidade|saudade|princesa|princesinha|bomdia|futebol'
+    + '|flamengo|corinthians|palmeiras|saopaulo|santos|vasco|gremio|internacional|cruzeiro|atletico|botafogo|fluminense|bahia'
+    + '|maria|jose|joao|ana|pedro|paulo|lucas|gabriel|miguel|arthur|davi|rafael|mateus|carlos|marcos|antonio|francisco|juliana|fernanda|patricia|leticia|amanda|bruna|julia))?$');
 
   async function chaveDaSenha(senha, sal, voltas) {
     const bruta = await crypto.subtle.importKey('raw', emBytes(senha.normalize('NFC')), 'PBKDF2', false, ['deriveKey']);
@@ -342,10 +352,11 @@
 
   function senhaFraca(senha) {
     const s = semAcento(senha).toLowerCase();
-    if (senha.length < 8) return 'Use pelo menos 8 letras ou números.';
-    if (/^\d+$/.test(s) && s.length < 12) return 'Só com números é fácil de adivinhar. Misture letras.';
-    if (new Set(s).size < 4 || '01234567890123456789'.includes(s) || /^(senha|password|qwerty|abcdefgh)/.test(s)) return 'Esta senha é fácil de adivinhar. Escolha outra.';
     const letras = (t) => semAcento(t).toLowerCase().replace(/[^a-z]/g, '');
+    if (senha.length < 10) return 'Use pelo menos 10 letras ou números.';
+    if (/^[\d\s./-]+$/.test(s)) return 'Só com números é fácil de adivinhar. Misture letras.';
+    // Uma palavra dessas com números do lado é o que os programas de invasão tentam primeiro.
+    if (new Set(s).size < 5 || /^(senha|password|qwerty|asdfg|abcdef)/.test(s) || SENHAS_COMUNS.test(letras(senha))) return 'Esta senha é fácil de adivinhar. Escolha outra.';
     const nomes = [CONTA, (document.querySelector('.marca') || {}).textContent].map(letras).filter((n) => n.length > 3);
     if (nomes.includes(letras(senha))) return 'Não use o nome do site como senha.';
     return '';
@@ -800,7 +811,7 @@
     let segredo = null;
     const daApple = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     const chave = campo('Chave do GitHub', { placeholder: 'github_pat_…', spellcheck: 'false', autocapitalize: 'off', dica: 'Cole aqui o código que você copiou.' });
-    const senha = campo('Senha do painel', { type: 'password', autocomplete: 'new-password', dica: 'Pelo menos 8 letras ou números. Três palavras que só você sabe funcionam bem.' });
+    const senha = campo('Senha do painel', { type: 'password', autocomplete: 'new-password', dica: 'Pelo menos 10 letras ou números. Três palavras que só você sabe funcionam bem.' });
     const repetir = campo('Repita a senha', { type: 'password', autocomplete: 'new-password' });
     const segundo = passo(2, 'Cole a chave aqui', h('form', { novalidate: true, onsubmit: conferir }, chave.el,
       h('div.pn-botoes', null, botao('Conferir a chave', { type: 'submit', classe: 'botao-cheio' }))));
@@ -928,6 +939,9 @@
     const dias = diasDaChave();
     const ligado = ligacao(base.dados.site);
     const numeros = [];       // o que redesenhar em cada cartão quando o total muda
+    const recados = h('div', { role: 'status' }), vigia = h('div', { role: 'status' });
+    paraLigar.push(() => olharVigia(vigia).catch(() => 0));
+    if (ligado) paraLigar.push(() => conhecerServidor(lerServidor(ligado.servidor)).then((s) => { trocar(recados, desviosDoPix(ligado, s)); }).catch(() => 0));
     const lista = (nome, itens) => itens.length > 0 && h('section', null, h('h2.pn-secao', null, nome), h('div.pn-vaqs', null, itens.map((c) => cartao(c, base, numeros))));
     if (ligado && todas.some((c) => c.mercadopago)) {
       paraLigar.push(() => {
@@ -946,7 +960,9 @@
       h('div.pn-cabeca', null, titulo('Suas vaquinhas'), h('a.botao.botao-cheio', { href: '#nova' }, icone('mais'), h('span', null, 'Nova vaquinha'))),
       h('div.pn-colunas', null,
         h('div.pn-principal', null,
+          recados,
           quadroDaPublicacao(base),
+          vigia,
           dias <= 15 && h('div.pn-nota', null, icone('chave'), h('div', null,
             h('p', null, frase(`**A sua chave do GitHub vence ${dias > 1 ? `em ${dias} dias` : 'hoje ou amanhã'}.** Crie outra para o painel não parar.`)),
             botao('Trocar a chave agora', { classe: 'botao-fantasma botao-pequeno', onclick: async () => {
@@ -970,6 +986,27 @@
           atalho('historico', 'historico', 'Histórico', 'Veja o que mudou e volte atrás'),
           atalho('ajuda', 'ajuda', 'Ajuda', 'Dúvidas, celular perdido e golpes'),
           h('a.pn-atalho', { href: '../', target: '_blank', rel: 'noopener' }, caixaIcone('abrir'), h('span', null, h('strong', null, 'Ver o site'), h('small', null, 'Como as pessoas veem')))))];
+  }
+
+  // Quatro vezes por dia, o GitHub confere se o site no ar é igual ao publicado (o vigiar do publicar.yml). Se ele achar uma
+  // diferença, ou se parar de conferir, o dono fica sabendo aqui, além do e-mail do GitHub.
+  async function olharVigia(lugar) {
+    const lista = (await pedir('GET', noRepo('/actions/runs?event=schedule&per_page=10'))).workflow_runs || [];
+    const ultima = lista.find((r) => String(r.path || '').split('@')[0] === FLUXO && r.status === 'completed' && r.conclusion !== 'cancelled');
+    if (!ultima) return;
+    const quando = quandoFoi(ultima.created_at), parada = Date.now() - new Date(ultima.created_at) > 3 * 864e5;
+    if (parada) {
+      trocar(lugar, h('div.pn-nota', null, icone('alerta'), h('div', null,
+        h('p', null, h('strong', null, 'A vigia do site está parada.'), ` A última conferência foi ${quando}. O GitHub desliga a vigia de um site que fica muito tempo sem mudanças.`),
+        h('p', null, frase('Na página que abrir, toque em **Enable workflow**.')),
+        linkFora('Ligar a vigia no GitHub', `${GITHUB}/${REPO}/actions/workflows/${FLUXO.split('/').pop()}`, { classe: 'botao-fantasma botao-pequeno' }))));
+    } else if (ultima.conclusion !== 'success') {
+      trocar(lugar, h('div.pn-nota', null, icone('alerta'), h('div', null,
+        h('p', null, h('strong', null, 'A vigia achou um problema no site'), ` ${quando}. Veja o que ela escreveu e mostre para quem fez o site antes de divulgar mais.`),
+        linkFora('Ver o que ela achou', paginaDaRodada(ultima), { classe: 'botao-fantasma botao-pequeno' }))));
+    } else {
+      trocar(lugar, h('p.pn-vigia', null, icone('escudo'), h('span', null, `Site conferido pelo GitHub ${quando}: igual ao que você publicou.`)));
+    }
   }
 
   const atalho = (rota, figura, nome, texto) => h('a.pn-atalho', { href: '#' + rota }, caixaIcone(figura), h('span', null, h('strong', null, nome), h('small', null, texto)));
@@ -1811,10 +1848,23 @@
         || 'O Mercado Pago não aceitou a chave. Copie de novo o Access Token de produção para o Secret MP_TOKEN.'],
       [s.aviso === 'ok', { ok: 'Avisos do Mercado Pago chegando.', esperando: 'Nenhum aviso do Mercado Pago chegou ainda.',
         falta: 'Falta a assinatura secreta, o Secret MP_SEGREDO. Sem ela as doações também são confirmadas, só que mais devagar.' }[s.aviso]
-        || 'A assinatura secreta está errada. Copie de novo a do Mercado Pago para o Secret MP_SEGREDO.'],
+        || 'Chegou um aviso com a assinatura errada, e o servidor recusou. Se foi o seu teste, copie de novo a assinatura secreta do Mercado Pago para o Secret MP_SEGREDO.'],
       s.busca === false && [false, 'A última conferência com o Mercado Pago falhou. O servidor tenta de novo sozinho.'],
     ];
     return h('ul.pn-checagem', null, linhas.filter(Boolean).map(([certo, texto]) => h('li', { class: certo && 'certo' }, icone(certo ? 'check' : 'alerta'), h('span', null, texto))));
+  }
+
+  // O que está diferente do que foi conferido no teste de R$ 1,00. Vazio quando está tudo certo.
+  function desviosDoPix(p, s) {
+    const outraChave = s.chave && travados(p).length > 0 && !travados(p).includes(s.chave);
+    return [
+      s.conta && s.conta !== p.conta && h('div.pn-nota', null, icone('alerta'), h('p', null, h('strong', null, 'O servidor está recebendo em outra conta do Mercado Pago'),
+        `, a nº ${s.conta}${s.nome ? `, de ${s.nome}` : ''}. Se foi você que trocou, ligue de novo. Se não foi, troque já as senhas do Mercado Pago e da Cloudflare.`)),
+      outraChave && h('div.pn-nota', null, icone('alerta'), h('div', null,
+        h('p', null, h('strong', null, 'O PIX automático está indo para outra chave PIX.'), ' Por segurança, o site parou de mostrar o código. Se você mudou as chaves PIX da conta do Mercado Pago, é só refazer o teste. '
+          + 'Se não mudou, alguém pode ter entrado no servidor: troque já as senhas do GitHub, da Cloudflare e do Mercado Pago.'),
+        h('a.botao.botao-fantasma.botao-pequeno', { href: '#pix-automatico/trocar' }, h('span', null, 'Refazer o teste')))),
+    ].filter(Boolean);
   }
 
   async function verPixAutomatico(parte) {
@@ -1834,9 +1884,7 @@
       const pagina = (rotulo) => linkFora(rotulo, endereco, { classe: 'botao-fantasma botao-pequeno' });
       try {
         const s = await conhecerServidor(endereco);
-        trocar(lugar, s.conta && s.conta !== p.conta && h('div.pn-nota', null, icone('alerta'), h('p', null, h('strong', null, 'O servidor está recebendo em outra conta do Mercado Pago'),
-          `, a nº ${s.conta}${s.nome ? `, de ${s.nome}` : ''}. Se foi você que trocou, ligue de novo. Se não foi, troque já as senhas do Mercado Pago e da Cloudflare.`)),
-        checagem(s), h('div.pn-botoes', null, pagina('Abrir a página do servidor')));
+        trocar(lugar, desviosDoPix(p, s), checagem(s), h('div.pn-botoes', null, pagina('Abrir a página do servidor')));
       } catch (erro) {
         if (!erro.tipo) throw erro;
         trocar(lugar, h('p.dica.erro', null, erro.tipo === 'sem-resposta' ? 'O servidor não respondeu agora. Enquanto ele não volta, só recebem as vaquinhas com chave PIX de reserva.' : erro.message),
@@ -1847,17 +1895,21 @@
     const abertas = base.dados.campanhas.filter((c) => aberta(c) && !ehExemplo(c)), sem = abertas.filter((c) => !automatica(c));
     return [
       h('section.bloco.pn-bloco', null, h('h2', null, caixaIcone('qr'), 'Está ligado'),
-        h('div.pn-destino', null, caixaIcone('escudo'), h('div', null, h('p', null, 'O dinheiro vai para ', h('strong', null, p.titular), h('code.pn-chave', null, `Mercado Pago, conta nº ${p.conta}`)))),
+        h('div.pn-destino', null, caixaIcone('escudo'), h('div', null, h('p', null, 'O dinheiro vai para ', h('strong', null, p.titular), h('code.pn-chave', null, `Mercado Pago, conta nº ${p.conta}`)),
+          travados(p).length > 0 && h('p.pn-certo', null, icone('cadeado'), h('span', null, `Destino travado na chave do teste, selo ${travados(p).map(seloCurto).join(' ou ')}.`)))),
+        !travados(p).length && h('div.pn-nota', null, icone('alerta'), h('div', null,
+          h('p', null, h('strong', null, 'O destino não está travado.'), ' Refaça o teste de R$ 1,00: depois dele, o site só mostra PIX que vá para a sua chave, mesmo que alguém invada o servidor.'),
+          h('a.botao.botao-fantasma.botao-pequeno', { href: '#pix-automatico/trocar' }, h('span', null, 'Refazer o teste')))),
         lugar,
         abertas.length > 0 && h('p.pn-quais', null, sem.length ? ['Ainda recebem só pela chave PIX: ', h('strong', null, sem.map((c) => c.titulo).join(', ')), '. Para mudar, toque em Editar na vaquinha.']
           : 'Todas as vaquinhas abertas recebem por aqui.')),
-      h('div.pn-botoes', null, h('a.botao.botao-fantasma', { href: '#pix-automatico/trocar' }, h('span', null, 'Trocar a conta ou o servidor')))];
+      h('div.pn-botoes', null, h('a.botao.botao-fantasma', { href: '#pix-automatico/trocar' }, h('span', null, 'Refazer o teste ou trocar a conta')))];
   }
 
   function ligarServidor(antiga, base) {
     const faltaLigar = (dados) => dados.campanhas.filter((c) => aberta(c) && !ehExemplo(c) && !automatica(c) && c.id.length <= 51);
     const guardada = guardado(TESTE_DO_PIX);
-    let teste = guardada && Date.now() - guardada.desde < 20 * 3600000 ? guardada : null;
+    let teste = guardada && typeof guardada.selo === 'string' && Date.now() - guardada.desde < 20 * 3600000 ? guardada : null;
     let servidor = '', conta = {}, relogio = 0, saiu = false;
 
     const etapa = (n, nome, ...conteudo) => {
@@ -1921,7 +1973,8 @@
     const semTeste = h('p.dica.erro', { hidden: true, role: 'alert' });
     const formTeste = h('form', { novalidate: true, onsubmit: pedirTeste }, email.el, semTeste, h('div.pn-botoes', null, botao('Fazer o PIX de teste', { type: 'submit', classe: 'botao-cheio' })));
     const qr = h('div.qr', { role: 'img', 'aria-label': 'QR code do PIX de teste' });
-    const pagar = h('div', { hidden: true },
+    const paraOnde = h('div.pn-para-onde');
+    const pagar = h('div', { hidden: true }, paraOnde,
       h('div.pn-botoes', null, h('button.botao.botao-cheio', { type: 'button', onclick: (ev) => V.copiar(teste.codigo, ev.currentTarget, 'Código copiado! Cole no app do banco.') }, icone('copiar'), h('span', null, 'Copiar o código PIX'))),
       h('details', { open: matchMedia('(pointer: fine)').matches }, h('summary', null, 'Pagar com outro celular (QR code)'), qr),
       h('div.esperando', null, h('span.esperando-sinal', { 'aria-hidden': 'true' }), h('p', { role: 'status' }, h('strong', null, 'Esperando o pagamento…'), 'Repare no nome de quem recebe, no app do banco: você vai usar no próximo passo.')),
@@ -1937,11 +1990,18 @@
       if (!email.errar(meu ? '' : 'Digite o seu e-mail, como nome@exemplo.com.')) { email.entrada.focus(); return; }
       await comBotao(formTeste.querySelector('.botao'), async (dizer) => {
         dizer('Fazendo o PIX…');
-        try {
+        const fazer = async () => {
           const r = await noServidor(servidor, '/doar', { vaquinha: '_teste', valor: 100, email: meu });
           const campos = V.lerCodigo(r.codigo);
           if (!campos || Math.round(Number(campos['54']) * 100) !== 100) throw new Error('indisponivel');
-          teste = { servidor, chave: r.chave, codigo: r.codigo, desde: Date.now() };
+          return { ...r, selo: await V.seloDoCodigo(r.codigo) };
+        };
+        try {
+          const r = await fazer();
+          // O destino só é travado se um segundo PIX, que ninguém paga, for para a mesma chave. Se o Mercado Pago trocasse de
+          // chave a cada PIX, a trava pararia as doações.
+          const outro = await fazer().catch(() => dormir(2500).then(fazer)).catch(() => null);
+          teste = { servidor, chave: r.chave, codigo: r.codigo, desde: Date.now(), selo: outro && outro.selo === r.selo ? r.selo : '' };
         } catch (erro) {
           if (erro.message === 'email') email.errar('O Mercado Pago não aceitou este e-mail. Tente outro.');
           else outroTeste(erro.message);
@@ -1955,8 +2015,21 @@
     function mostrarTeste() {
       formTeste.hidden = true;
       pagar.hidden = false;
+      mostrarDestino();
       V.desenharQr(qr, teste.codigo);
       acompanhar();
+    }
+
+    // Para qual chave PIX o teste vai, e se ela é a de sempre. É a melhor hora de notar um destino trocado.
+    function mostrarDestino() {
+      const chavePix = V.chaveDoCodigo(teste.codigo), { tipo } = conferirChave(chavePix);
+      const antes = antiga ? travados(antiga) : [];
+      trocar(paraOnde, chavePix ? [
+        h('p', null, `Este PIX vai para a chave PIX${tipo ? ` (${tipo.replace('chave ', '')})` : ''}:`, h('code.pn-chave', null, chavePix)),
+        antes.length > 0 && !antes.includes(teste.selo) && h('p.pn-atencao', null, h('strong', null, 'É outra chave, diferente da que está travada hoje.'), ' Só pague se foi você que mudou as chaves PIX da conta.'),
+        h('p', null, 'Ela precisa ser sua. As suas chaves aparecem na área PIX do app do Mercado Pago.'),
+        ['CPF', 'telefone', 'e-mail'].includes(tipo) && h('p', null, `O seu ${tipo} vai dentro do código que cada pessoa copia. Se preferir não mostrar, deixe só uma chave aleatória na conta do Mercado Pago e faça outro PIX.`),
+      ] : h('p', null, 'O código não diz para qual chave PIX vai. Confira bem o nome de quem recebe, no app do banco.'));
     }
 
     function outroTeste(motivo) {
@@ -1983,6 +2056,12 @@
       conta = await conhecerServidor(servidor).catch(() => conta);
       if (saiu) return;
       segunda.concluir('Teste pago', 'O dinheiro entrou, e o site ficou sabendo sozinho.');
+      trocar(trava, teste.selo
+        ? h('p.pn-certo', null, icone('cadeado'), h('span', null, `Destino travado: o site só vai mostrar PIX que vá para essa chave. Selo ${seloCurto(teste.selo)}.`))
+        : h('div.pn-nota', null, icone('alerta'), h('p', null, h('strong', null, 'O destino não pôde ser travado.'), V.chaveDoCodigo(teste.codigo)
+          ? ' O Mercado Pago não confirmou a mesma chave em dois PIX seguidos. Pode ligar assim mesmo e refazer o teste outro dia.'
+          : ' O código do Mercado Pago não diz para qual chave vai. Pode ligar assim mesmo, mas avise quem fez o site.')),
+      h('p', null, h('button.link-botao', { type: 'button', onclick: () => { guardar(TESTE_DO_PIX, null); rotear(); } }, 'Fazer outro teste')));
       titular.valor = limpo(conta.nome).slice(0, 60);
       numeroDaConta.el.hidden = !!conta.conta;
       mostrarFrase();
@@ -2002,7 +2081,13 @@
     titular.entrada.addEventListener('input', mostrarFrase);
     const quantas = faltaLigar(base.dados).length;
     const nasAbertas = h('input', { type: 'checkbox', checked: true });
-    const terceira = etapa(3, 'Ligue no site', h('form', { novalidate: true, onsubmit: ligar }, titular.el, numeroDaConta.el, exemploDeFrase,
+    const trava = h('div.pn-trava');
+    // O servidor diz que o PIX chegou, mas quem prova que ele chegou na conta certa é o app do dono.
+    const vi = h('input', { type: 'checkbox', onchange: () => { faltaVer.hidden = true; } });
+    const faltaVer = h('p.dica.erro', { hidden: true, role: 'alert' }, 'Abra o app do Mercado Pago e veja se o R$ 1,00 chegou. É isso que prova que a conta é a sua.');
+    const terceira = etapa(3, 'Ligue no site', h('form', { novalidate: true, onsubmit: ligar }, trava,
+      h('label.pn-marcar.pn-vi', null, vi, h('span', null, 'Abri o app do Mercado Pago e o R$ 1,00 do teste está na minha conta.')), faltaVer,
+      titular.el, numeroDaConta.el, exemploDeFrase,
       quantas > 0 && h('label.pn-marcar.pn-nas-abertas', null, nasAbertas, h('span', null, quantas === 1 ? 'Usar também na vaquinha que já está aberta.' : `Usar também nas ${quantas} vaquinhas que já estão abertas.`)),
       h('div.pn-botoes', null, botao('Ligar o PIX automático', { type: 'submit', classe: 'botao-cheio' })),
       h('p.dica', null, 'O GitHub vai pedir a sua confirmação, porque isto diz para onde vai o dinheiro.')));
@@ -2014,14 +2099,19 @@
         !titular.errar(/[A-Za-z]/.test(semAcento(nova.titular)) ? '' : 'Digite o nome que o app do banco mostrou.') && titular,
         !numeroDaConta.errar(/^\d{4,20}$/.test(nova.conta) ? '' : 'Digite só os números da conta.') && numeroDaConta,
       ].filter(Boolean);
+      if (!vi.checked) { faltaVer.hidden = false; vi.focus(); return; }
       if (ruins.length) { levarAoErro(ruins); return; }
+      // Na mesma conta, as chaves já conferidas continuam valendo: ela pode ter mais de uma.
+      const mesma = !!antiga && antiga.conta === nova.conta && lerServidor(antiga.servidor) === servidor;
+      if (teste.selo) nova.selos_pix = [...new Set([teste.selo, ...(mesma ? travados(antiga) : [])])].slice(0, 5);
       await comBotao(ev.target.querySelector('.botao'), async (andamento) => {
         // Servidor novo com conta nova começa do zero: o que entrou na conta antiga passa a contar como somado à mão.
         const doZero = !!antiga && lerServidor(antiga.servidor) !== servidor && antiga.conta !== nova.conta;
         if (doZero) await buscarTotais(base.dados.site);
         const antigos = estado.totais;
         if (doZero) estado.totais = {};
-        const sha = await enviar({ mensagem: antiga ? 'Conta do PIX automático trocada' : 'PIX automático ligado', andamento, aplicar: (dados) => {
+        const oQue = mesma ? 'Teste do PIX automático refeito' : antiga ? 'Conta do PIX automático trocada' : 'PIX automático ligado';
+        const sha = await enviar({ mensagem: oQue, andamento, aplicar: (dados) => {
           for (const c of doZero ? dados.campanhas.filter((x) => x.mercadopago) : []) {
             const [soma, vezes] = somado(c, antigos);
             c.arrecadado = centavos((Number(c.arrecadado) || 0) + soma / 100);
@@ -2032,7 +2122,7 @@
           if (nasAbertas.checked) for (const c of faltaLigar(dados)) mudarAutomatico(c, { ligado: true });
         } });
         guardar(TESTE_DO_PIX, null);
-        depoisDeEnviar(sha, { texto: antiga ? 'Conta do PIX automático trocada' : 'PIX automático ligado' });
+        depoisDeEnviar(sha, { texto: oQue });
         if (!sha) location.hash = 'inicio';
       });
     }
@@ -2137,6 +2227,11 @@
         'A pessoa escolhe o valor, põe o e-mail e paga no app do banco dela. O dinheiro cai na sua conta do Mercado Pago, e o total da vaquinha sobe sozinho. Se você devolver uma doação, ela sai do total.',
         'Quem faz isso é um servidor pequeno, que fica na sua conta da Cloudflare. Para ver se está tudo certo com ele, abra **PIX automático** no começo do painel.',
         'O Mercado Pago cobra uma tarifa por PIX recebido. O site mostra o valor cheio de cada doação, antes da tarifa.'),
+      pergunta('O que impede alguém de desviar as doações?',
+        '**O destino travado.** O site só mostra PIX que vá para a chave conferida no teste de R$ 1,00. Mesmo que alguém invada o servidor e troque a conta, o código não aparece para ninguém.',
+        '**A sua confirmação.** Trocar a chave, a conta, uma foto ou um contato só vale depois que você confirma no GitHub.',
+        '**A vigia.** Quatro vezes por dia, o GitHub confere se o site no ar é igual ao que você publicou e manda um e-mail se achar diferença.',
+        'Se você mudar ou apagar a chave PIX da conta do Mercado Pago, refaça o teste em **PIX automático**. Até lá, o site não mostra o PIX automático.'),
       pergunta('E se o PIX automático falhar?',
         'O site oferece a chave PIX de reserva da vaquinha, se você cadastrou uma. O dinheiro vai direto para essa conta, e o site não fica sabendo: olhe o extrato e use **Somar doação à mão**, nos três pontinhos da vaquinha.'),
       pergunta('Publiquei e o site ainda mostra o antigo',
