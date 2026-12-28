@@ -7,15 +7,16 @@ Uso, dentro desta pasta:   python gerar.py      (no Linux: python3 gerar.py)
   --sem-imagens       não refaz as imagens dos anúncios (mais rápido)
   --so-previa         das imagens, faz só a da prévia do link (é o que o GitHub usa para publicar)
   --refazer-imagens   refaz todas as imagens dos anúncios, mesmo sem mudança
-  --confirmar-pix     marca como conferidas as chaves PIX e as contas da InfinitePay novas ou
+  --confirmar-pix     marca como conferidas as chaves PIX e a conta do PIX automático novas ou
                       trocadas (só depois de testar cada uma: veja o LEIA-ME)
 
 Cria:
   publicar/             o site pronto para ir ao ar. SÓ esta pasta sobe para a hospedagem:
                         index.html, privacidade.html, 404.html, c/<id>/index.html,
                         o painel do cliente (PASTA_DO_PAINEL), assets/, img/ (fotos sem os
-                        dados escondidos), _headers (cabeçalhos de segurança), robots.txt,
-                        sitemap.xml e .well-known/security.txt
+                        dados escondidos), doacoes.json (as vaquinhas abertas para o PIX automático: o servidor
+                        de pagamentos lê), _headers (cabeçalhos de segurança), robots.txt, sitemap.xml e
+                        .well-known/security.txt
   anuncios/             kit de anúncios da Meta (só para você): anuncios/index.html, e em
                         anuncios/<id>/ as imagens de cada formato e os textos
 
@@ -37,7 +38,7 @@ import subprocess
 import sys
 import urllib.parse
 
-from ferramentas import baixar_dependencias, chaves_pix, infinitepay, limpar_imagens
+from ferramentas import baixar_dependencias, chaves_pix, limpar_imagens
 
 RAIZ = pathlib.Path(__file__).resolve().parent
 DADOS = RAIZ / "dados" / "campanhas.json"
@@ -77,6 +78,9 @@ PERMISSOES = ("accelerometer=(), autoplay=(), camera=(), display-capture=(), enc
               "screen-wake-lock=(), serial=(), usb=(), xr-spatial-tracking=()")
 # example.com é reservado (RFC 2606): ninguém consegue cadastrar uma chave PIX nele.
 DOMINIO_DE_EXEMPLO = "@example.com"
+# O servidor do PIX automático (servidor/pagamentos.js) mora na Cloudflare de quem recebe, neste tipo de endereço.
+SERVIDOR = re.compile(r"https://[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.workers\.dev")
+ID_MAX = 51           # o id entra no nome que a doação leva no Mercado Pago, que tem limite
 MINIMO_PADRAO = 20
 VALORES_PADRAO = [20, 30, 50, 100, 150, 200]
 CHAMADA_PADRAO = "Ajude *quem precisa* com uma doação."
@@ -91,7 +95,7 @@ erros = []
 VERSAO = {}
 IMAGENS = {}       # caminho em img/ -> bytes já sem os dados escondidos (preenchido na conferência)
 LIMPEZA = {}       # caminho em img/ -> o que foi tirado dele
-FORMAS = {"pix"}   # como dá para doar nas vaquinhas abertas (main() acerta antes de montar as páginas)
+FORMAS = {"pix"}   # como as vaquinhas abertas recebem (main() acerta antes de montar as páginas)
 
 # Ícones em traço (24x24), desenhados no estilo da coleção Lucide.
 ICONES = {
@@ -208,7 +212,17 @@ def porcentagem(c):
     meta = float(c.get("meta") or 0)
     if meta <= 0:
         return 0.0
-    return max(0.0, float(c.get("arrecadado") or 0) / meta * 100)
+    return max(0.0, arrecadado(c) / meta * 100)
+
+
+def arrecadado(c):
+    """Tudo o que a vaquinha já recebeu: o que foi anotado à mão e o que o PIX automático tinha somado na última
+    publicação. Com a página aberta, o site.js troca esse número pelo do momento."""
+    return float(c.get("arrecadado") or 0) + float((c.get("mercadopago") or {}).get("valor") or 0)
+
+
+def doacoes_de(c):
+    return int(c.get("doacoes") or 0) + int((c.get("mercadopago") or {}).get("doacoes") or 0)
 
 
 def pct_texto(p):
@@ -293,32 +307,40 @@ def valores_sugeridos(site):
     return limpos or [minimo]
 
 
-def formas(c):
-    """Como dá para doar nesta vaquinha: "pix" (direto no app do banco), "infinitepay" (cartão ou PIX, na página
-    dela) ou os dois."""
-    return {nome for nome, tem in (("pix", (c.get("pix") or {}).get("chave")),
-                                   ("infinitepay", (c.get("infinitepay") or {}).get("tag"))) if tem}
+def esta_aberta(c):
+    return c.get("status", "aberta") == "aberta"
 
 
-def formas_do_site(campanhas):
-    """Para os textos que falam do site inteiro. Sem vaquinha aberta fala só de PIX, que sempre existe."""
-    juntas = set()
-    for c in campanhas:
-        if c.get("status", "aberta") == "aberta":
-            juntas |= formas(c)
-    return juntas or {"pix"}
+def automatica(c):
+    """Recebe pelo PIX automático, que o servidor de pagamentos cria e confirma no Mercado Pago?"""
+    return (c.get("mercadopago") or {}).get("ligado") is True
 
 
-def por_forma(como, pix, infinite, os_dois=None):
-    """Escolhe o texto certo para o jeito de doar. Sem os_dois, vale o da InfinitePay, que também aceita PIX."""
-    if "infinitepay" not in como:
-        return pix
-    return os_dois if "pix" in como and os_dois is not None else infinite
+def tem_chave(c):
+    """Tem uma chave PIX comum? Numa vaquinha com PIX automático ela é a reserva, para quando ele falhar."""
+    return bool((c.get("pix") or {}).get("chave"))
 
 
-def pedido_de_doacao(site, como):
+def servidor(site):
+    """Endereço do servidor de pagamentos, ou "" se o PIX automático ainda não foi ligado no painel."""
+    return ((site.get("pagamentos") or {}).get("servidor") or "").strip().rstrip("/")
+
+
+def formas_do_site(site, campanhas):
+    """Para os textos que falam do site inteiro: "auto" (PIX automático), "pix" (chave comum) ou os dois. Sem
+    vaquinha aberta, vale o que as próximas vão usar."""
+    abertas = {"auto" if automatica(c) else "pix" for c in campanhas if esta_aberta(c)}
+    return abertas or {"auto" if servidor(site) else "pix"}
+
+
+def por_forma(automatico, comum, os_dois):
+    """Escolhe o texto do site inteiro conforme o jeito como as vaquinhas abertas recebem."""
+    return os_dois if len(FORMAS) > 1 else automatico if "auto" in FORMAS else comum
+
+
+def pedido_de_doacao(site):
     """O pedido que vai na imagem do anúncio e na prévia do link."""
-    return f"Doe{por_forma(como, ' pelo PIX', '')} a partir de {reais_curto(valor_minimo(site))}"
+    return f"Doe pelo PIX a partir de {reais_curto(valor_minimo(site))}"
 
 
 def perfil_instagram(site):
@@ -384,6 +406,22 @@ def texto_doacoes(n):
     return f"{numero_br(n, 0)} {plural(n, 'doação', 'doações')}"
 
 
+def centavos(valor):
+    return round(float(valor or 0) * 100)
+
+
+def ao_vivo(c):
+    """Marcas para o site.js pôr o total do momento, só nas vaquinhas abertas com PIX automático: o que foi anotado à mão
+    e o que o PIX automático tinha somado na última publicação (centavos e doações). Dentro do bloco, cada número tem um
+    data-n (veja mostrarTotal, no site.js)."""
+    if not (automatica(c) and esta_aberta(c)):
+        return ""
+    somado = c["mercadopago"]
+    return (f' data-total-de="{e(c["id"])}" data-meta="{centavos(c.get("meta"))}"'
+            f' data-por-fora="{centavos(c.get("arrecadado"))} {int(c.get("doacoes") or 0)}"'
+            f' data-somado="{centavos(somado.get("valor"))} {int(somado.get("doacoes") or 0)}"')
+
+
 def botoes_contato(site):
     itens = "".join(elo(c, f'{icone(c["icone"])}<span>{e(c["rotulo"])}</span>', f'botao-social {c["classe"]}')
                     for c in contatos(site))
@@ -405,12 +443,12 @@ def tem_pixel(site):
     return bool((site.get("meta_pixel") or "").strip())
 
 
-def politica(site, *, cabecalho=False, do_painel=False, com_infinitepay=False):
+def politica(site, *, cabecalho=False, do_painel=False, com_servidor=False):
     """Política de segurança de conteúdo (CSP): o navegador só roda e só carrega o que vem do
     próprio site. Com o Pixel da Meta configurado, libera também os endereços da Meta.
-    Só a página que recebe pela InfinitePay pode falar com ela, para criar e conferir o pagamento.
-    O painel nunca carrega nada da Meta: conversa com o GitHub, testa a conta da InfinitePay e mostra a foto que
-    está sendo escolhida.
+    Só a página com PIX automático pode falar com o servidor de pagamentos, e com nenhum outro.
+    O painel nunca carrega nada da Meta: conversa com o GitHub e com o servidor de pagamentos (de qualquer conta da
+    Cloudflare, porque é nele que o endereço é testado antes de valer) e mostra a foto que está sendo escolhida.
     Trusted Types: nenhum script consegue enfiar HTML ou código na página por texto."""
     pixel = tem_pixel(site) and not do_painel
     meta_js = " https://connect.facebook.net" if pixel else ""
@@ -422,7 +460,7 @@ def politica(site, *, cabecalho=False, do_painel=False, com_infinitepay=False):
         f"img-src 'self'{meta_img}{' blob:' * do_painel}",
         "font-src 'self'",
     ]
-    conversa = ["https://api.github.com"] * do_painel + [infinitepay.API] * (do_painel or com_infinitepay)
+    conversa = ["https://api.github.com", "https://*.workers.dev"] if do_painel else [servidor(site)] * com_servidor
     if pixel:
         conversa += ["https://www.facebook.com", "https://connect.facebook.net"]
     if conversa:
@@ -441,7 +479,7 @@ def politica(site, *, cabecalho=False, do_painel=False, com_infinitepay=False):
 
 
 def pagina(*, site, titulo, descricao, prefixo, corpo, url="", imagem="", imagem_alt="",
-           imagem_tamanho=None, extra_head="", classe="", indexar=True, com_infinitepay=False):
+           imagem_tamanho=None, extra_head="", classe="", indexar=True, com_servidor=False):
     og = []
     if url:
         og.append(f'<link rel="canonical" href="{e(url)}">')
@@ -465,6 +503,9 @@ def pagina(*, site, titulo, descricao, prefixo, corpo, url="", imagem="", imagem
     if oficial:
         # O site.js compara com o endereço aberto: numa cópia, esconde o PIX e avisa.
         og.append(f'<meta name="endereco-oficial" content="{e(oficial)}">')
+    if com_servidor:
+        # O site.js pede a ele o PIX de cada doação e o total do momento.
+        og.append(f'<meta name="servidor-de-pagamentos" content="{e(servidor(site))}">')
     if not indexar:
         og.append('<meta name="robots" content="noindex">')
     og_html = "\n".join(og)
@@ -477,7 +518,7 @@ def pagina(*, site, titulo, descricao, prefixo, corpo, url="", imagem="", imagem
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="{politica(site, com_infinitepay=com_infinitepay)}">
+<meta http-equiv="Content-Security-Policy" content="{politica(site, com_servidor=com_servidor)}">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>{e(titulo)}</title>
@@ -525,25 +566,21 @@ def topo(site, prefixo, cta):
 </header>"""
 
 
-def rodape(site, prefixo, como=None):
-    """como: os jeitos de doar da página. Sem isso, valem os do site inteiro."""
-    como = como or FORMAS
+def rodape(site, prefixo):
     ano = hoje().year
     itens = "".join(elo(c, f'{icone(c["icone"])}<span>{e(c["rotulo"])}</span>') for c in contatos(site))
     fale = f"""<div class="rodape-col">
       <p class="rodape-titulo">Fale com a gente</p>
       {itens}
     </div>""" if itens else ""
-    frase = "Vaquinhas solidárias com doação " + por_forma(como, "por PIX.", "por PIX ou cartão.")
+    frase = "Vaquinhas solidárias com doação por PIX."
     if perfil_instagram(site):
         frase += " As novidades e os comprovantes são publicados no Instagram."
     permissao = ""
     if (site.get("meta_pixel") or "").strip():
         permissao = f'<a href="{prefixo}privacidade.html#pixel" data-rever-pixel>Permissão de medição</a>'
     endereco = (f"Endereço oficial: <strong>{e(dominio(site))}</strong>. " if dominio(site) else "")
-    no_pix = "Antes de confirmar um PIX, confira no app do banco se o nome do recebedor é o mesmo da página."
-    no_cartao = "Os dados do cartão só são pedidos na página da InfinitePay, nunca neste site."
-    confira = por_forma(como, no_pix, no_cartao, f"{no_pix} {no_cartao}")
+    confira = "Antes de confirmar um PIX, confira no app do banco se o nome do recebedor é o mesmo da página."
     return f"""<footer class="rodape">
   <div class="rodape-dentro">
     <div class="rodape-marca">
@@ -581,15 +618,21 @@ def selos(c, com_categoria=False):
     return f'<div class="selos">{juntos}</div>' if itens else ""
 
 
+def quantas_doacoes(c):
+    """O número de doações some quando ainda não há nenhuma. Na vaquinha ao vivo ele fica escondido, à espera."""
+    n = doacoes_de(c)
+    if not n and not ao_vivo(c):
+        return ""
+    return f'<span data-n="doacoes"{"" if n else " hidden"}>{texto_doacoes(n)}</span>'
+
+
 def progresso(c, compacto=False):
     p = porcentagem(c)
-    doacoes = int(c.get("doacoes") or 0)
-    doacoes_html = f"<span>{texto_doacoes(doacoes)}</span>" if doacoes else ""
     classe = "progresso progresso-compacto" if compacto else "progresso"
-    return f"""<div class="{classe}">
-      <p class="progresso-valores"><strong>{reais(c.get('arrecadado'))}</strong><span>de {reais(c.get('meta'))}</span></p>
+    return f"""<div class="{classe}"{ao_vivo(c)}>
+      <p class="progresso-valores"><strong data-n="valor">{reais(arrecadado(c))}</strong><span>de {reais(c.get('meta'))}</span></p>
       {barra(p)}
-      <p class="progresso-rodape"><span><strong>{pct_texto(p)}</strong> da meta</span>{doacoes_html}</p>
+      <p class="progresso-rodape"><span><strong data-n="parte">{pct_texto(p)}</strong> da meta</span>{quantas_doacoes(c)}</p>
     </div>"""
 
 
@@ -630,22 +673,32 @@ def cartao(c, prefixo):
 
 def pagina_inicial(site, campanhas):
     prefixo = ""
-    abertas = [c for c in campanhas if c.get("status", "aberta") == "aberta"]
+    abertas = [c for c in campanhas if esta_aberta(c)]
     encerradas = [c for c in campanhas if c.get("status") == "encerrada"]
+    vivas = [c for c in abertas if automatica(c)]
 
-    total = sum(float(c.get("arrecadado") or 0) for c in campanhas)
-    doacoes = sum(int(c.get("doacoes") or 0) for c in campanhas)
+    total = sum(arrecadado(c) for c in campanhas)
+    doacoes = sum(doacoes_de(c) for c in campanhas)
     numeros = []
-    if total > 0:
-        numeros.append(("R$ " + numero_br(math.floor(total), 0), "arrecadados até hoje"))
-    if doacoes > 0:
-        numeros.append((numero_br(doacoes, 0), plural(doacoes, "doação recebida", "doações recebidas")))
+
+    def numero(valor, rotulo, nome="", escondido=False):
+        marcas = f' data-n="{nome}"' * bool(nome and vivas) + " hidden" * escondido
+        numeros.append(f"<div{marcas}><dt>{e(rotulo)}</dt><dd>{valor}</dd></div>")
+
+    if total > 0 or vivas:
+        numero("R$ " + numero_br(math.floor(total), 0), "arrecadados até hoje", "soma", total <= 0)
+    if doacoes > 0 or vivas:
+        numero(numero_br(doacoes, 0), plural(doacoes, "doação recebida", "doações recebidas"), "soma-doacoes", doacoes <= 0)
     if abertas:
-        numeros.append((str(len(abertas)), plural(len(abertas), "campanha aberta", "campanhas abertas")))
+        numero(len(abertas), plural(len(abertas), "campanha aberta", "campanhas abertas"))
     if encerradas:
-        numeros.append((str(len(encerradas)), plural(len(encerradas), "campanha concluída", "campanhas concluídas")))
-    numeros_html = "".join(f"<div><dt>{e(rotulo)}</dt><dd>{valor}</dd></div>" for valor, rotulo in numeros)
-    numeros_html = f'<dl class="numeros">{numeros_html}</dl>' if numeros else ""
+        numero(len(encerradas), plural(len(encerradas), "campanha concluída", "campanhas concluídas"))
+    # O site.js soma aqui o que cada vaquinha com PIX automático tem agora. O resto (as outras e o que foi anotado à mão)
+    # já vai pronto.
+    resto = centavos(total) - sum(centavos(c["mercadopago"].get("valor")) for c in vivas)
+    doacoes_do_resto = doacoes - sum(int(c["mercadopago"].get("doacoes") or 0) for c in vivas)
+    vivo = f' data-somar data-por-fora="{resto} {doacoes_do_resto}"' if vivas else ""
+    numeros_html = f'<dl class="numeros"{vivo}>{"".join(numeros)}</dl>' if numeros else ""
 
     insta = perfil_instagram(site)
     if abertas:
@@ -680,12 +733,10 @@ def pagina_inicial(site, campanhas):
   </section>"""
 
     garantias = [
-        ("escudo", "Recebedor identificado", por_forma(
-            FORMAS,
-            "O nome de quem recebe aparece na hora do PIX e no app do seu banco.",
-            "O nome de quem recebe aparece no site antes de você pagar.",
-        )),
-        ("extrato", "Valores conferidos", "O total vem do extrato da conta, com a data da última conferência."),
+        ("escudo", "Recebedor identificado", "O nome de quem recebe aparece na hora do PIX e no app do seu banco."),
+        por_forma(("extrato", "Total na hora", "Cada doação entra no total assim que o pagamento é confirmado."),
+                  ("extrato", "Valores conferidos", "O total vem do extrato da conta, com a data da última conferência."),
+                  ("extrato", "Valores conferidos", "Só entram no total as doações que já chegaram à conta.")),
     ]
     bloco_contato = ""
     if insta:
@@ -765,42 +816,36 @@ def pagina_inicial(site, campanhas):
         imagem_tamanho=tamanho,
         extra_head=extra,
         indexar=not any(c.get("exemplo") for c in campanhas),   # o Google não deve guardar campanha de exemplo
+        com_servidor=bool(vivas),
     )
 
 
 # ---------------------------------------------------------------- página de campanha
 
-def botao_de_doar(como):
-    return por_forma(como, "Doar com PIX", "Doar agora")
-
-
 def painel(c, site):
     p = porcentagem(c)
-    aberta = c.get("status", "aberta") == "aberta"
-    como = formas(c)
+    aberta = esta_aberta(c)
+    vivo = ao_vivo(c)
     minimo = valor_minimo(site)
     meta = float(c.get("meta") or 0)
-    arrecadado = float(c.get("arrecadado") or 0)
-    falta = meta - arrecadado
-    doacoes = int(c.get("doacoes") or 0)
+    falta = meta - arrecadado(c)
+    chegou = falta <= 0.004
 
-    doacoes_html = f"<span>{texto_doacoes(doacoes)}</span>" if doacoes else ""
-    if falta > 0.004 and not aberta:
-        falta_html = ""
-    elif falta > 0.004:
-        falta_html = (f'<p class="painel-falta">{icone("alvo")}'
-                      f'<span>Faltam <strong>{reais(falta)}</strong> para a meta</span></p>')
-    else:
-        falta_html = (f'<p class="painel-falta painel-falta-ok">{icone("check")}'
-                      f'<span><strong>Meta atingida!</strong> Obrigado a todos que ajudaram.</span></p>')
+    # Na vaquinha ao vivo as duas frases vão na página, e o site.js mostra a certa.
+    falta_html = ""
+    if aberta and (vivo or not chegou):
+        falta_html += (f'<p class="painel-falta" data-n="falta"{" hidden" * chegou}>{icone("alvo")}'
+                       f'<span>Faltam <strong>{reais(max(falta, 0))}</strong> para a meta</span></p>')
+    if vivo or chegou:
+        falta_html += (f'<p class="painel-falta painel-falta-ok" data-n="atingida"{" hidden" * (not chegou)}>{icone("check")}'
+                       f'<span><strong>Meta atingida!</strong> Obrigado a todos que ajudaram.</span></p>')
 
     if aberta:
         topo_painel = ""
-        onde = por_forma(como, "pelo app do seu banco", "por PIX ou cartão")
-        acoes = f"""<a class="botao botao-cheio botao-grande botao-largo" href="#doar" data-abrir-doacao data-cta-principal>{icone('coracao')}<span>{botao_de_doar(como)}</span></a>
-    <p class="painel-minimo">Doações a partir de {reais_curto(minimo)}, {onde}</p>"""
-        # Sem JavaScript a janela de doação não abre: mostra a chave PIX aqui mesmo.
-        if "pix" in como:
+        acoes = f"""<a class="botao botao-cheio botao-grande botao-largo" href="#doar" data-abrir-doacao data-cta-principal>{icone('coracao')}<span>Doar com PIX</span></a>
+    <p class="painel-minimo">Doações a partir de {reais_curto(minimo)}, pelo app do seu banco</p>"""
+        # Sem JavaScript a janela de doação não abre: mostra a chave PIX aqui mesmo, se houver uma.
+        if tem_chave(c):
             sem_janela = f"""<p class="rotulo">Chave PIX</p>
     <p><code class="chave-solta">{e(c['pix']['chave'])}</code></p>
     <p class="dica">Doação mínima de {reais(minimo)}. Confira se o banco mostra o nome <strong>{e(c['pix']['titular'])}</strong>.</p>"""
@@ -815,12 +860,28 @@ def painel(c, site):
                      "botao botao-fantasma botao-largo") if perfil_instagram(site) else "")
         chave_manual = ""
 
-    return f"""<div class="painel" id="doar">
+    def conferencia(rotulo, quando, explicacao, marca=""):
+        return f'<div{marca}><span class="rotulo">{rotulo}</span><strong>{quando}</strong><p>{explicacao}</p></div>'
+
+    if vivo:
+        # O site.js troca a primeira pela segunda quando o servidor responde. Se ele não responder, a página não mente.
+        somado_em = c["mercadopago"].get("em") or c.get("atualizado_em")
+        conferencias = conferencia("Última conferência", data_br(somado_em), "Total até essa data. O de agora aparece assim que "
+                                   "o servidor de pagamentos responder.", ' data-n="antes"')
+        conferencias += conferencia("Total automático", "Atualizado na hora", "Cada doação entra aqui assim que o pagamento é "
+                                    "confirmado.", ' data-n="agora" hidden')
+    else:
+        somado = c.get("mercadopago") or {}
+        conferencias = conferencia("Última conferência", data_br(max(c.get("atualizado_em") or "", somado.get("em") or "")),
+                                   "Soma das doações confirmadas até essa data." if somado.get("valor") else
+                                   "Total conferido no extrato da conta.")
+
+    return f"""<div class="painel" id="doar"{vivo}>
   {topo_painel}
-  <p class="painel-valor"><strong>{reais(arrecadado)}</strong><span>arrecadados</span></p>
+  <p class="painel-valor"><strong data-n="valor">{reais(arrecadado(c))}</strong><span>arrecadados</span></p>
   <p class="painel-meta">de {reais(meta)}</p>
   {barra(p, grande=True)}
-  <p class="painel-linha"><span><strong>{pct_texto(p)}</strong> da meta</span>{doacoes_html}</p>
+  <p class="painel-linha"><span><strong data-n="parte">{pct_texto(p)}</strong> da meta</span>{quantas_doacoes(c)}</p>
   {falta_html}
   {acoes}
   <div class="painel-bloco">
@@ -828,7 +889,7 @@ def painel(c, site):
     {botoes_compartilhar()}
   </div>
   <div class="painel-bloco">
-    <div class="info-linha">{caixa_icone('relogio')}<div><span class="rotulo">Última conferência</span><strong>{data_br(c.get('atualizado_em'))}</strong><p>Total conferido no extrato da conta.</p></div></div>
+    <div class="info-linha">{caixa_icone('relogio')}{conferencias}</div>
   </div>
   {chave_manual}
 </div>"""
@@ -873,20 +934,15 @@ def secao_contato(c, site):
     </section>"""
 
 
-def quem_recebe(c):
-    """A frase da janela que diz para quem vai o dinheiro. Com donos diferentes em cada forma, diz os dois."""
-    contas = []
-    if "pix" in formas(c):
-        relacao = (c["pix"].get("relacao") or "").strip().rstrip(".")
-        contas.append((c["pix"]["titular"], f", que {e(relacao)}" if relacao else ""))
-    if "infinitepay" in formas(c):
-        contas.append((c["infinitepay"]["titular"], ""))
-    if len({" ".join(nome.split()).lower() for nome, _ in contas}) == 1:
-        nome, complemento = contas[0]
-        return f"O dinheiro vai para <strong>{e(nome)}</strong>{complemento}."
-    (no_pix, complemento), (na_infinitepay, _) = contas
-    return (f"No PIX, o dinheiro vai para <strong>{e(no_pix)}</strong>{complemento}. "
-            f"Na InfinitePay, para <strong>{e(na_infinitepay)}</strong>.")
+def recebedor(c, site):
+    """O nome que o app do banco mostra para quem doa."""
+    return (site["pagamentos"] if automatica(c) else c["pix"])["titular"]
+
+
+def quem_recebe(c, site):
+    """A frase da janela que diz para quem vai o dinheiro."""
+    relacao = ((c["mercadopago"] if automatica(c) else c["pix"]).get("relacao") or "").strip().rstrip(".")
+    return f"O dinheiro vai para <strong>{e(recebedor(c, site))}</strong>{f', que {e(relacao)}' if relacao else ''}."
 
 
 RESUMO_DO_VALOR = """<div class="valor-resumo">
@@ -913,32 +969,70 @@ def etapa_do_valor(c, site):
           <button type="submit" class="botao botao-cheio">Continuar</button>
         </div>
       </form>
-      <p class="dialogo-garantia">{icone('escudo')}<span>{quem_recebe(c)}</span></p>
+      <p class="dialogo-garantia">{icone('escudo')}<span>{quem_recebe(c, site)}</span></p>
     </section>"""
 
 
-def etapa_da_forma():
-    """Só existe quando a vaquinha aceita as duas formas."""
-    opcao = lambda etapa, figura, nome, onde: (
-        f'<button type="button" class="outra-forma" data-ir="{etapa}">{caixa_icone(figura)}'
-        f'<span><strong>{nome}</strong><small>{onde}</small></span>{icone("seguir")}</button>')
-    return f"""<section class="etapa" data-etapa="forma" hidden>
-      <h2 class="etapa-titulo" tabindex="-1" data-foco>Como você quer pagar?</h2>
+def codigo_e_qr(titular, nome="copiaecola"):
+    """O código para colar e o QR code, com o aviso para conferir o nome. O site.js preenche os dois."""
+    return f"""<div class="pix-blocos">
+        <div class="copia-bloco">
+          <label for="{nome}">PIX copia e cola</label>
+          <textarea id="{nome}" readonly rows="4" data-copiaecola></textarea>
+          <button type="button" class="botao botao-cheio botao-grande botao-largo" data-copiar="#{nome}" data-copiado="Código copiado! No app do banco, confira se o recebedor é {titular}.">{icone('copiar')}<span>Copiar código PIX</span></button>
+        </div>
+        <div class="qr-bloco" data-qr-bloco>
+          <div class="qr" data-qr role="img" aria-label="QR code do PIX"></div>
+          <p class="qr-legenda"><span class="so-toque">Vai pagar por outro celular? Aponte a câmera do app do banco para o QR code.</span><span class="so-mouse">Abra o app do banco no celular e aponte a câmera para o QR code.</span></p>
+        </div>
+      </div>"""
+
+
+def confira_e_pague(titular):
+    return f"""<div class="confira">{icone('escudo')}<p><strong>Confira antes de confirmar:</strong> o app do banco deve mostrar <strong>{titular}</strong> como recebedor. Se aparecer outro nome, não confirme.</p></div>
+      <ol class="como-pagar">
+        <li>Abra o app do seu banco na área PIX.</li>
+        <li>Escaneie o QR code ou cole o código copiado.</li>
+        <li>Confira o nome do recebedor e confirme.</li>
+      </ol>"""
+
+
+def etapas_do_automatico(c, site):
+    """O e-mail, que o Mercado Pago exige, e o PIX feito na hora pelo servidor de pagamentos. O agradecimento só aparece
+    quando o Mercado Pago confirma que o dinheiro chegou."""
+    reserva = ""
+    if tem_chave(c):
+        reserva = f"""
+        <div data-reserva>
+          <button type="button" class="botao botao-fantasma botao-largo" data-ir="pix">Doar com o PIX comum</button>
+          <p class="dica">Ele vai para <strong>{e(c['pix']['titular'])}</strong> e só demora mais para aparecer no total.</p>
+        </div>"""
+    return f"""<section class="etapa" data-etapa="email" hidden>
+      <h2 class="etapa-titulo" tabindex="-1" data-foco>Qual é o seu e-mail?</h2>
       {RESUMO_DO_VALOR}
-      {opcao('pix', 'qr', 'PIX', 'Direto no app do seu banco')}
-      {opcao('infinitepay', 'cartao', 'Cartão de crédito', 'Na página da InfinitePay')}
+      <form class="outro" data-gerar-pix novalidate>
+        <label for="email-doador">Seu e-mail</label>
+        <input class="campo-email" id="email-doador" name="email" type="email" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="128" placeholder="nome@exemplo.com" aria-describedby="dica-email">
+        <p class="dica" id="dica-email" data-dica-email>O Mercado Pago pede um e-mail para fazer o PIX. Este site não guarda o seu.</p>
+        <button type="submit" class="botao botao-cheio botao-grande botao-largo">{icone('qr')}<span>Gerar o PIX</span></button>
+      </form>
+      <div class="sem-pix" data-sem-pix hidden>
+        <p role="alert" data-sem-pix-motivo></p>{reserva}
+      </div>
+    </section>
+
+    <section class="etapa" data-etapa="pix-automatico" hidden>
+      <h2 class="etapa-titulo" tabindex="-1" data-foco>Pague com PIX</h2>
+      {RESUMO_DO_VALOR}
+      {codigo_e_qr(e(recebedor(c, site)), "copiaecola-automatico")}
+      <div class="esperando" data-esperando><span class="esperando-sinal" aria-hidden="true"></span><p aria-live="polite"><strong data-esperando-titulo>Esperando o pagamento…</strong><span data-esperando-texto>Depois de pagar, volte para esta página: a confirmação aparece sozinha.</span></p></div>
+      {confira_e_pague(e(recebedor(c, site)))}
+      <button type="button" class="botao botao-fantasma botao-largo etapa-fim" data-ja-paguei>{icone('check')}<span>Já paguei</span></button>
     </section>"""
-
-
-def outro_jeito(c):
-    if len(formas(c)) < 2:
-        return ""
-    return """
-      <button type="button" class="link-botao outro-jeito" data-ir="forma">Pagar de outro jeito</button>"""
 
 
 def etapa_do_pix(c, site):
-    """Pagar com o QR code ou o copia e cola, no app do banco."""
+    """O PIX comum, com a chave da vaquinha: o código é montado no aparelho de quem doa, sem servidor nenhum."""
     pix = c["pix"]
     aviso = ""
     if c.get("exemplo"):
@@ -949,77 +1043,34 @@ def etapa_do_pix(c, site):
       <h2 class="etapa-titulo" tabindex="-1" data-foco>Pague com PIX</h2>
       {aviso}
       {RESUMO_DO_VALOR}
-      <div class="pix-blocos">
-        <div class="copia-bloco">
-          <label for="copiaecola">PIX copia e cola</label>
-          <textarea id="copiaecola" readonly rows="4" data-copiaecola></textarea>
-          <button type="button" class="botao botao-cheio botao-grande botao-largo" data-copiar="#copiaecola" data-copiado="Código copiado! No app do banco, confira se o recebedor é {titular}.">{icone('copiar')}<span>Copiar código PIX</span></button>
-        </div>
-        <div class="qr-bloco" data-qr-bloco>
-          <div class="qr" data-qr role="img" aria-label="QR code do PIX"></div>
-          <p class="qr-legenda"><span class="so-toque">Vai pagar por outro celular? Aponte a câmera do app do banco para o QR code.</span><span class="so-mouse">Abra o app do banco no celular e aponte a câmera para o QR code.</span></p>
-        </div>
-      </div>
-      <div class="confira">{icone('escudo')}<p><strong>Confira antes de confirmar:</strong> o app do banco deve mostrar <strong>{titular}</strong> como recebedor. Se aparecer outro nome, não confirme.</p></div>
-      <ol class="como-pagar">
-        <li>Abra o app do seu banco na área PIX.</li>
-        <li>Escaneie o QR code ou cole o código copiado.</li>
-        <li>Confira o nome do recebedor e confirme.</li>
-      </ol>
+      {codigo_e_qr(titular)}
+      {confira_e_pague(titular)}
       <details class="chave-manual">
         <summary>Prefere digitar a chave PIX?</summary>
         <div class="chave-manual-corpo">
           <div class="chave-linha"><code id="chave-pix">{sem_embaralhar(e(pix.get('chave', '')))}</code><button type="button" class="botao-mini" data-copiar="#chave-pix" data-copiado="Chave copiada! Confira se o banco mostra {titular}.">{icone('copiar')}<span>Copiar</span></button></div>
           <p class="dica">Digite o valor no app do banco (mínimo de {reais(valor_minimo(site))}) e confira se aparece o nome <strong>{titular}</strong>.</p>
         </div>
-      </details>{outro_jeito(c)}
+      </details>
       <button type="button" class="botao botao-fantasma botao-largo etapa-fim" data-ir="obrigado">{icone('check')}<span>Já fiz o PIX</span></button>
     </section>"""
 
 
-ENDERECOS_DA_INFINITEPAY = "<strong>infinitepay.io</strong> ou <strong>infinitepay.com.br</strong>"
-
-
-def etapas_da_infinitepay(c):
-    """O pagamento acontece todo na página da InfinitePay. Aqui fica o caminho até lá, já com o valor, e a volta: o
-    site.js pergunta à InfinitePay se o pagamento foi mesmo confirmado antes de agradecer."""
-    return f"""<section class="etapa" data-etapa="infinitepay" hidden>
-      <h2 class="etapa-titulo" tabindex="-1" data-foco>Pague na InfinitePay</h2>
-      {RESUMO_DO_VALOR}
-      <ol class="como-pagar">
-        <li>Toque no botão: a página da InfinitePay abre com o valor pronto.</li>
-        <li>Preencha CPF, e-mail e celular, e pague com {por_forma(formas(c), '', 'PIX ou cartão', 'o cartão')}.</li>
-        <li>No fim, toque em “Continuar” para voltar a esta página.</li>
-      </ol>
-      <button type="button" class="botao botao-cheio botao-grande botao-largo" data-pagar>{icone('abrir')}<span>Ir para o pagamento</span></button>
-      <p class="dica erro" role="alert" data-erro-do-pagamento hidden></p>{outro_jeito(c)}
-      <div class="confira">{icone('escudo')}<p><strong>Confira antes de pagar:</strong> tem de abrir o app da InfinitePay ou um endereço que termina em {ENDERECOS_DA_INFINITEPAY}. Se abrir outra coisa, feche.</p></div>
-      <p class="dialogo-garantia">{icone('usuario')}<span>O dinheiro vai para a conta de <strong>{e(c['infinitepay']['titular'])}</strong> na InfinitePay.</span></p>
-    </section>
-
-    <section class="etapa obrigado" data-etapa="volta" hidden>
-      <h2 class="etapa-titulo" tabindex="-1" data-foco data-volta-titulo>Conferindo o seu pagamento…</h2>
-      <p data-volta-texto aria-live="polite">Só um instante.</p>
-      <button type="button" class="botao botao-fantasma botao-largo etapa-fim" data-fechar>Fechar</button>
-    </section>"""
-
-
 def janela_doacao(c, site):
-    como = formas(c)
     onde_ver = (f" As novidades e os comprovantes saem no Instagram {elo(contatos(site)[0])}."
                 if perfil_instagram(site) else "")
-    contas, etapas = "", [etapa_do_valor(c, site)]
-    if len(como) > 1:
-        etapas.append(etapa_da_forma())
-    if "pix" in como:
+    contas, etapas, recados = "", [etapa_do_valor(c, site)], ""
+    if automatica(c):
+        contas += " data-automatico"
+        etapas.append(etapas_do_automatico(c, site))
+        recados += f"""
+      <p data-recado="confirmada" hidden>A sua doação de <strong data-valor-confirmado></strong> foi confirmada e já está no total da página.{onde_ver}</p>"""
+    if tem_chave(c):
         pix = c["pix"]
         contas += f' data-chave="{e(pix["chave"])}" data-titular="{e(pix["titular"])}" data-cidade="{e(pix["cidade"])}"'
         etapas.append(etapa_do_pix(c, site))
-    if "infinitepay" in como:
-        contas += f' data-infinitepay="{e(c["infinitepay"]["tag"])}" data-infinitepay-titular="{e(c["infinitepay"]["titular"])}"'
-        etapas.append(etapas_da_infinitepay(c))
-    comprovante = """
-      <p data-comprovante hidden><a class="botao botao-fantasma botao-pequeno" target="_blank" rel="noopener noreferrer">Ver o comprovante</a></p>""" * ("infinitepay" in como)
+        recados += f"""
+      <p data-recado="a-conferir" hidden>Sua doação entra no total da página assim que for conferida no extrato.{onde_ver}</p>"""
     juntas = "\n\n    ".join(etapas)
     return f"""<dialog class="dialogo" id="janela-doar" aria-labelledby="janela-titulo" data-minimo="{valor_minimo(site):.2f}"{contas}>
   <div class="dialogo-caixa">
@@ -1036,8 +1087,7 @@ def janela_doacao(c, site):
 
     <section class="etapa obrigado" data-etapa="obrigado" hidden>
       <div class="obrigado-icone">{icone('coracao', 'cheio')}</div>
-      <h2 class="etapa-titulo" tabindex="-1" data-foco>Muito obrigado!</h2>
-      <p><span data-recado>Sua doação</span> entra no total da página assim que for conferida no extrato.{onde_ver}</p>{comprovante}
+      <h2 class="etapa-titulo" tabindex="-1" data-foco>Muito obrigado!</h2>{recados}
       <p class="obrigado-convite">Quer ajudar mais um pouco? Mande para quem também pode ajudar:</p>
       {botoes_compartilhar()}
       <button type="button" class="botao botao-cheio botao-largo etapa-fim" data-fechar>Fechar</button>
@@ -1048,14 +1098,12 @@ def janela_doacao(c, site):
 
 def secao_seguranca(c, site):
     """Como doar sem cair em golpe: o que conferir e o que a campanha nunca pede."""
-    como = formas(c)
-    itens = []
-    if "pix" in como:
-        itens.append(f"O PIX desta campanha vai só para <strong>{e(c['pix']['titular'])}</strong>. Se o app do banco "
-                     "mostrar outro nome, não confirme.")
-    if "infinitepay" in como:
-        itens.append("Este site nunca pede os dados do seu cartão. Eles só são digitados na página da InfinitePay, que abre "
-                     f"pelo botão daqui, num endereço que termina em {ENDERECOS_DA_INFINITEPAY}.")
+    nomes = dict.fromkeys([recebedor(c, site)] + ([c["pix"]["titular"]] if tem_chave(c) else []))
+    nomes_html = " ou ".join(f"<strong>{e(nome)}</strong>" for nome in nomes)
+    itens = [f"O PIX desta campanha vai só para {nomes_html}. Se o app do banco mostrar outro nome, não confirme."]
+    if automatica(c):
+        itens.append("Para doar, esta página pede só o valor e um e-mail. Ninguém precisa da sua senha, do seu CPF nem de "
+                     "dados de cartão.")
     oficiais = []
     if dominio(site):
         oficiais.append(f"O endereço oficial é <strong>{e(dominio(site))}</strong>")
@@ -1067,9 +1115,8 @@ def secao_seguranca(c, site):
                      "mesmo que tenham as mesmas fotos.")
     itens.append("Ninguém da campanha pede doação por mensagem particular, por ligação, para outra chave PIX ou "
                  "por outro link. Os contatos oficiais são só os desta página.")
-    if "pix" in como:
-        itens.append("Vai pagar no mesmo celular? Depois de colar o código, confira o nome e o valor no app "
-                     "do banco: existe vírus de celular que troca o código copiado.")
+    itens.append("Vai pagar no mesmo celular? Depois de colar o código, confira o nome e o valor no app "
+                 "do banco: existe vírus de celular que troca o código copiado.")
     if contatos(site):
         onde = "pelo nosso Instagram" if perfil_instagram(site) else "pelos contatos acima"
         itens.append(f"Viu uma cópia desta campanha ou um perfil falso com estas fotos? Avise {onde}.")
@@ -1084,8 +1131,7 @@ def pagina_campanha(c, site, imagem_link=False):
     """imagem_link: existe c/<id>/compartilhar.jpg (feita junto com os anúncios)."""
     prefixo = "../../"
     p = porcentagem(c)
-    aberta = c.get("status", "aberta") == "aberta"
-    como = formas(c) if aberta else set()
+    aberta = esta_aberta(c)
     exemplo = bool(c.get("exemplo"))
     url = endereco_absoluto(site, f"c/{c['id']}/")
 
@@ -1124,9 +1170,9 @@ def pagina_campanha(c, site, imagem_link=False):
     barra_fixa = ""
     janela = ""
     if aberta:
-        barra_fixa = f"""<div class="barra-fixa" data-barra-fixa>
-  <div class="barra-fixa-texto"><strong>{reais(c.get('arrecadado'))}</strong><span>de {reais(c.get('meta'))} · {pct_texto(p)}</span></div>
-  <a class="botao botao-cheio" href="#doar" data-abrir-doacao>{icone('coracao')}<span>{botao_de_doar(como)}</span></a>
+        barra_fixa = f"""<div class="barra-fixa" data-barra-fixa{ao_vivo(c)}>
+  <div class="barra-fixa-texto"><strong data-n="valor">{reais(arrecadado(c))}</strong><span data-n="resumo">de {reais(c.get('meta'))} · {pct_texto(p)}</span></div>
+  <a class="botao botao-cheio" href="#doar" data-abrir-doacao>{icone('coracao')}<span>Doar com PIX</span></a>
 </div>"""
         janela = janela_doacao(c, site)
 
@@ -1159,13 +1205,13 @@ def pagina_campanha(c, site, imagem_link=False):
 </main>
 {janela}
 {barra_fixa}
-{rodape(site, prefixo, como)}"""
+{rodape(site, prefixo)}"""
 
     alt_capa = c.get("capa_descricao") or c["titulo"]
     if imagem_link:
         imagem, tamanho = endereco_absoluto(site, f"c/{c['id']}/compartilhar.jpg"), (1200, 630)
         # a imagem é a peça do anúncio: foto + título + pedido
-        pedido = pedido_de_doacao(site, como) if aberta else "Obrigado a todos que ajudaram"
+        pedido = pedido_de_doacao(site) if aberta else "Obrigado a todos que ajudaram"
         alt_imagem = f"{c['titulo']}: {pedido[0].lower()}{pedido[1:]}. Foto: {alt_capa}"
     elif foto_aceita_na_previa(c.get("capa")):
         imagem, tamanho, alt_imagem = endereco_absoluto(site, c.get("capa", "")), None, alt_capa
@@ -1182,10 +1228,10 @@ def pagina_campanha(c, site, imagem_link=False):
         imagem_alt=alt_imagem,
         imagem_tamanho=tamanho,
         extra_head=(f'<script src="{prefixo}{QR_JS}?v={VERSAO.get("qr", "1")}" defer></script>'
-                    if "pix" in como else ""),
+                    if aberta else ""),
         classe="com-barra-fixa" if aberta else "",
         indexar=not exemplo,
-        com_infinitepay="infinitepay" in como,
+        com_servidor=bool(ao_vivo(c)),
     )
 
 
@@ -1205,19 +1251,32 @@ def pagina_privacidade(site):
         bloco_pixel = f"""<section class="bloco" id="pixel" aria-labelledby="t-pixel">
       <h2 id="t-pixel">{caixa_icone('info')}Pixel da Meta (Facebook e Instagram)</h2>
       <p>As campanhas são divulgadas em anúncios do Facebook e do Instagram. Para saber se os anúncios funcionam, o site pode usar o Pixel da Meta. <strong>Ele só é ligado se você tocar em “Pode medir”.</strong> Se você recusar, nada é enviado à Meta. A sua escolha fica guardada só no seu navegador.</p>
-      <p>Com a sua permissão, o site avisa à Meta quando você abre uma página, quando {por_forma(FORMAS, "gera um PIX e quando toca em “Já fiz o PIX”", "vai para a página de pagamento e quando a InfinitePay confirma a doação", "gera um PIX ou vai para a página de pagamento e quando diz que já doou ou a InfinitePay confirma a doação")}, junto com o valor escolhido. A Meta pode ligar essas visitas à sua conta do Facebook ou do Instagram, conforme a <a href="https://www.facebook.com/privacy/policy/" target="_blank" rel="noopener">política de privacidade dela</a>.</p>
+      <p>Com a sua permissão, o site avisa à Meta quando você abre uma página, quando gera um PIX e quando {por_forma("o pagamento é confirmado", "toca em “Já fiz o PIX”", "o pagamento é confirmado ou você toca em “Já fiz o PIX”")}, junto com o valor escolhido. A Meta pode ligar essas visitas à sua conta do Facebook ou do Instagram, conforme a <a href="https://www.facebook.com/privacy/policy/" target="_blank" rel="noopener">política de privacidade dela</a>.</p>
       <p><button type="button" class="botao botao-fantasma botao-pequeno" data-rever-pixel>Mudar minha escolha</button></p>
     </section>"""
     else:
         bloco_pixel = ""
-    fora = ", a não ser a Meta, se você permitir a medição dos anúncios (veja abaixo)" if pixel else ""
-    no_pix = ("O código PIX é montado no seu próprio aparelho, e o pagamento acontece no app do seu banco: "
-              "o site não vê nem recebe dados da sua conta.")
-    na_infinitepay = ("o site manda para a InfinitePay só o valor e o nome da vaquinha. Os seus dados e os do cartão são "
-                      "digitados na página dela, com as regras de privacidade dela: o site não vê nem recebe nenhum. Quando "
-                      "você volta, o site pergunta à InfinitePay se o pagamento foi confirmado.")
-    pagamento = por_forma(FORMAS, no_pix, f"Quando você vai para o pagamento, {na_infinitepay}",
-                          f"{no_pix} Se você escolher o cartão, {na_infinitepay}")
+    no_aparelho = "o código PIX é montado no seu próprio aparelho, e o site não recebe nada"
+    no_banco = "O pagamento acontece no app do seu banco: o site não vê nem recebe dados da sua conta."
+    automatico = ("o site pede um e-mail, porque o Mercado Pago exige um para fazer o PIX. Ele vai para o Mercado Pago, que "
+                  "recebe o pagamento e segue a política de privacidade dele, e não fica guardado aqui")
+    doacao = por_forma(f"Para doar não há cadastro nem login. Além do valor, {automatico}. {no_banco}",
+                       f"Para doar não há cadastro, login nem formulário: {no_aparelho}. {no_banco}",
+                       f"Para doar não há cadastro nem login. Quando o PIX tem confirmação automática, {automatico}. Quando não "
+                       f"tem, {no_aparelho}. {no_banco}")
+    tecnicos = "pode registrar dados técnicos da visita, como o endereço IP e o navegador, para manter o site no ar e protegido contra ataques"
+    if "auto" in FORMAS:
+        titulo_dados = "O que acontece com os seus dados"
+        servidor_html = """
+      <p>Para confirmar a doação e somar o total, o servidor de pagamentos do site guarda a vaquinha, o valor, a data e se o PIX foi pago, sem o seu nome nem o seu e-mail. Contra abusos, ele guarda também o seu endereço de internet embaralhado, por cerca de um dia.</p>"""
+        visita = (f"As letras e o desenho do QR code ficam no próprio site. O total de cada vaquinha vem do servidor de pagamentos, "
+                  f"que fica na Cloudflare. Como em qualquer site, a empresa que hospeda o site e a que hospeda esse servidor podem{tecnicos[4:]}.")
+    else:
+        titulo_dados = "O site não guarda dados seus"
+        servidor_html = ""
+        fora = ", a não ser a Meta, se você permitir a medição dos anúncios (veja abaixo)" if pixel else ""
+        visita = (f"As letras e o gerador de QR code ficam no próprio site: nenhuma empresa de fora fica sabendo da sua visita{fora}. "
+                  f"Como em qualquer site, a empresa que hospeda o site {tecnicos}.")
     corpo = f"""{topo(site, prefixo, f'<a class="botao botao-fantasma botao-pequeno topo-opcional" href="index.html#campanhas">Ver campanhas</a>')}
 <main id="conteudo" class="texto-simples">
   <div class="texto-simples-dentro">
@@ -1225,9 +1284,9 @@ def pagina_privacidade(site):
     <h1>Privacidade</h1>
     <p class="resumo">O que acontece com os seus dados quando você visita o site {e(site['nome'])} e doa para uma campanha.</p>
     <section class="bloco" aria-labelledby="t-dados">
-      <h2 id="t-dados">{caixa_icone('escudo')}O site não guarda dados seus</h2>
-      <p>Para doar não há cadastro, login nem formulário. {pagamento}</p>
-      <p>As letras e o gerador de QR code ficam no próprio site: nenhuma empresa de fora fica sabendo da sua visita{fora}. Como em qualquer site, a empresa que hospeda o site pode registrar dados técnicos da visita, como o endereço IP e o navegador, para manter o site no ar e protegido contra ataques.</p>
+      <h2 id="t-dados">{caixa_icone('escudo')}{titulo_dados}</h2>
+      <p>{doacao}</p>{servidor_html}
+      <p>{visita}</p>
     </section>
     {bloco_pixel}
     <section class="bloco" aria-labelledby="t-direitos">
@@ -1404,7 +1463,7 @@ def molde_criativo(site, *, foto, titulo_html, pedido, pedido_icone, meta_html="
 
 
 def meta_atingida(c):
-    return float(c.get("arrecadado") or 0) >= float(c.get("meta") or 0) - 0.004
+    return arrecadado(c) >= float(c.get("meta") or 0) - 0.004
 
 
 def molde_campanha(c, site):
@@ -1415,7 +1474,7 @@ def molde_campanha(c, site):
         return molde_criativo(
             site, foto=foto_do_anuncio(c), posicao=posicao_da_foto(c),
             chip=c.get("categoria", ""), titulo_html=e(frase),
-            pedido=pedido_de_doacao(site, formas(c)), pedido_icone="coracao",
+            pedido=pedido_de_doacao(site), pedido_icone="coracao",
             meta_html=f"Meta <strong>{reais_curto(c.get('meta'))}</strong>",
             exemplo=bool(c.get("exemplo")),
         )
@@ -1423,7 +1482,7 @@ def molde_campanha(c, site):
         site, foto=foto_do_anuncio(c), posicao=posicao_da_foto(c),
         chip="Meta atingida" if meta_atingida(c) else "Vaquinha concluída", chip_ok=True, titulo_html=e(frase),
         pedido="Obrigado a todos que ajudaram", pedido_icone="coracao",
-        meta_html=f"<strong>{reais_curto(c.get('arrecadado'))}</strong> arrecadados",
+        meta_html=f"<strong>{reais_curto(arrecadado(c))}</strong> arrecadados",
         concluida=True, exemplo=bool(c.get("exemplo")),
     )
 
@@ -1431,7 +1490,7 @@ def molde_campanha(c, site):
 def molde_site(site):
     return molde_criativo(
         site, foto="", titulo_html=com_destaque(site.get("chamada") or CHAMADA_PADRAO),
-        pedido=pedido_de_doacao(site, FORMAS), pedido_icone="coracao",
+        pedido=pedido_de_doacao(site), pedido_icone="coracao",
     )
 
 
@@ -1460,12 +1519,8 @@ def textos_anuncio(c, site):
     frase = titulo if titulo[-1:] in ".!?" else titulo + "."
 
     if aberta:
-        como = formas(c)
-        onde = por_forma(como, "pelo app do seu banco", "por PIX ou cartão")
-        rapido = por_forma(como, "Leva menos de um minuto", "Leva poucos minutos")
-
         def principal(comprovantes, fecho):
-            itens = [f"Meta: {meta}", f"Doe a partir de {minimo}, {onde}"] + [comprovantes] * insta
+            itens = [f"Meta: {meta}", f"Doe a partir de {minimo}, pelo app do seu banco"] + [comprovantes] * insta
             return f"{resumo}\n\n" + "\n".join(f"✅ {i}" for i in itens) + f"\n\n{fecho}"
 
         textos = [principal("Comprovantes publicados no nosso Instagram", "Toque no link para ajudar. Obrigado! 💚")]
@@ -1474,32 +1529,29 @@ def textos_anuncio(c, site):
         if gastos:
             textos.append(f"{titulo}\n\nO que a meta vai pagar:\n{gastos}\nTotal: {meta}\n\n"
                           f"Doe a partir de {minimo} pelo link.")
-        textos.append(f"{frase}\n\nUma doação a partir de {minimo} já ajuda. É "
-                      + por_forma(como, "por PIX, direto no app do seu banco,", "por PIX ou cartão")
-                      + f" e {rapido[0].lower()}{rapido[1:]}."
+        textos.append(f"{frase}\n\nUma doação a partir de {minimo} já ajuda. É por PIX, direto no app do seu banco, e "
+                      "leva cerca de um minuto."
                       + ("\n\nAs novidades e os comprovantes saem no nosso Instagram." if insta else ""))
-        doe = por_forma(como, f"Doe a partir de {minimo} pelo PIX", f"Doe a partir de {minimo}")
-        titulos = [t for t in (curto, doe, "Sua ajuda faz diferença") if t]
-        descricoes = ["Comprovantes no Instagram"] * insta + [
-            rapido, por_forma(como, "Doação por PIX", "Doação por PIX ou cartão")]
+        titulos = [t for t in (curto, pedido_de_doacao(site), "Sua ajuda faz diferença") if t]
+        descricoes = ["Comprovantes no Instagram"] * insta + ["Leva cerca de um minuto", "Doação por PIX"]
         botao = "Doar agora (se não aparecer na lista, use Saiba mais)"
         legenda = principal("Comprovantes publicados aqui no perfil", "🔗 Link na bio para doar. Obrigado! 💚")
         fecho_insta = "🔗 Link na bio para doar."
     else:
-        doacoes = int(c.get("doacoes") or 0)
+        doacoes = doacoes_de(c)
         com_doacoes = f" com {texto_doacoes(doacoes)}" if doacoes else ""
         cada_uma = " Cada uma ajudou." if doacoes > 1 else ""
-        arrecadado = reais_curto(c.get("arrecadado"))
+        total = reais_curto(arrecadado(c))
         if meta_atingida(c):
             abertura = f"Conseguimos! 💚 {titulo}: a meta de {meta} foi atingida{com_doacoes}."
             chamada = "Meta atingida! Obrigado"
         else:
-            abertura = f"{titulo}: a vaquinha terminou com {arrecadado} arrecadados{com_doacoes}. 💚"
+            abertura = f"{titulo}: a vaquinha terminou com {total} arrecadados{com_doacoes}. 💚"
             chamada = "Obrigado a quem ajudou"
         fotos = " As fotos e os comprovantes estão no nosso Instagram." if insta else ""
         textos = [
             f"{abertura}\n\nObrigado a todos que ajudaram!{fotos}",
-            f"{titulo}: foram {arrecadado} arrecadados{com_doacoes}.{cada_uma} 💚\n\n"
+            f"{titulo}: foram {total} arrecadados{com_doacoes}.{cada_uma} 💚\n\n"
             "Conheça também as campanhas abertas.",
         ]
         titulos = [t for t in (chamada, "Conheça as campanhas abertas", curto) if t]
@@ -1780,8 +1832,9 @@ def pagina_kit(site, campanhas):
   </section>""")
 
     eventos = ("<code>PageView</code>, <code>ViewContent</code> (página da campanha), <code>InitiateCheckout</code> "
-               "(gerou o PIX ou foi para a página da InfinitePay, com o valor) e <code>Donate</code> (tocou em “Já fiz o "
-               "PIX” ou voltou da InfinitePay com o pagamento confirmado, com o valor).")
+               "(gerou o PIX, com o valor) e <code>Donate</code> ("
+               + por_forma("o pagamento foi confirmado", "tocou em “Já fiz o PIX”",
+                           "o pagamento foi confirmado ou, no PIX comum, a pessoa tocou em “Já fiz o PIX”") + ", com o valor).")
     if pixel:
         medir = (f"<p><strong>Pixel ligado</strong> (ID {e(pixel)}). O site pede permissão ao visitante antes de ligar o Pixel. "
                  f"Eventos enviados: {eventos}</p>")
@@ -1899,15 +1952,16 @@ TIPOS = {
 FORMATO_SITE = {
     "texto": "nome chamada slogan instagram whatsapp facebook email responsavel url repositorio "
              "meta_pixel meta_verificacao imagem_compartilhar",
-    "número": "doacao_minima", "números": "valores_sugeridos", "sim ou não": "hsts_preload",
+    "número": "doacao_minima", "números": "valores_sugeridos", "sim ou não": "hsts_preload", "bloco": "pagamentos",
 }
+FORMATO_PAGAMENTOS = {"texto": "servidor conta titular"}
 FORMATO_CAMPANHA = {
     "texto": "id status titulo resumo categoria capa capa_descricao beneficiario",
     "data": "criada_em atualizado_em", "número": "meta arrecadado", "inteiro": "doacoes", "textos": "historia",
-    "blocos": "uso_do_dinheiro", "bloco": "pix infinitepay anuncio", "sim ou não": "exemplo",
+    "blocos": "uso_do_dinheiro", "bloco": "pix mercadopago anuncio", "sim ou não": "exemplo",
 }
 FORMATO_PIX = {"texto": "chave titular cidade relacao"}
-FORMATO_INFINITEPAY = {"texto": "tag titular"}
+FORMATO_MERCADOPAGO = {"sim ou não": "ligado", "texto": "relacao", "número": "valor", "inteiro": "doacoes", "data": "em"}
 FORMATO_ANUNCIO = {"texto": "frase foto posicao_foto", "textos": "textos titulos descricoes"}
 FORMATO_GASTO = {"texto": "item", "número": "valor"}
 
@@ -2050,35 +2104,41 @@ def conferir_enderecos(site, campanhas):
             erros.append("'site.facebook' deve ser o link da página (ex.: https://www.facebook.com/minhavaquinha).")
 
 
-def conferir_doacao(c, cid):
-    """Vaquinha aberta precisa de pelo menos um jeito de doar: PIX, InfinitePay ou os dois."""
-    preenchido = {bloco: any((c.get(bloco) or {}).values()) for bloco in ("pix", "infinitepay")}
-    if preenchido["pix"]:
+def conferir_pagamentos(site):
+    """O servidor do PIX automático: onde ele está, em qual conta do Mercado Pago recebe e o nome que o banco mostra."""
+    p = site.get("pagamentos") or {}
+    if not any((v or "").strip() for v in p.values()):
+        site.pop("pagamentos", None)
+        return
+    for campo in ("conta", "titular"):
+        p[campo] = (p.get(campo) or "").strip()
+    p["servidor"] = servidor(site)
+    if not SERVIDOR.fullmatch(p["servidor"]):
+        erros.append("'site.pagamentos.servidor' precisa ser o endereço que a Cloudflare deu ao servidor de pagamentos "
+                     "(ex.: https://pagamentos.minhaconta.workers.dev).")
+    if not re.fullmatch(r"[0-9]{4,20}", p["conta"]):
+        erros.append("'site.pagamentos.conta' deve ter só o número da conta do Mercado Pago, que o servidor mostra.")
+    if not chaves_pix.nome_no_codigo(p["titular"], 25):
+        erros.append("'site.pagamentos.titular' precisa do nome que o app do banco mostra para quem doa.")
+
+
+def conferir_doacao(c, cid, site):
+    """Vaquinha aberta precisa de pelo menos um jeito de doar: o PIX automático, a chave PIX ou os dois."""
+    comum = any((c.get("pix") or {}).values())
+    if comum:
         conferir_pix(c, cid)
-    if preenchido["infinitepay"]:
-        conferir_infinitepay(c, cid)
-    if not any(preenchido.values()):
-        erros.append(f"Campanha '{cid}': falta dizer como doar. Preencha o bloco 'pix' (chave, titular e cidade), "
-                     "o bloco 'infinitepay' (tag e titular) ou os dois.")
-
-
-def conferir_infinitepay(c, cid):
-    """A InfiniteTag diz em qual conta da InfinitePay o dinheiro cai."""
-    conta = c["infinitepay"]
-    for campo in ("tag", "titular"):
-        conta[campo] = (conta.get(campo) or "").strip()
-        if not conta[campo]:
-            erros.append(f"Campanha '{cid}': falta 'infinitepay.{campo}'.")
-    if conta["tag"]:
-        try:
-            conta["tag"] = infinitepay.conferir(conta["tag"])
-        except ValueError as erro:
-            erros.append(f"Campanha '{cid}': {erro}")
+    if automatica(c):
+        if not servidor(site):
+            erros.append(f"Campanha '{cid}': o PIX automático está ligado, mas falta conectar o servidor de pagamentos "
+                         "(bloco 'site.pagamentos').")
+        if len(cid) > ID_MAX:
+            erros.append(f"Campanha '{cid}': o id tem {len(cid)} letras; com o PIX automático, ele pode ter até {ID_MAX}.")
         if c.get("exemplo"):   # exemplo não passa pela trava (veja conferir_pix)
-            erros.append(f"Campanha '{cid}' está marcada como exemplo, mas tem uma conta da InfinitePay. "
-                         "Se a campanha é real, apague a linha \"exemplo\": true. Se é só exemplo, apague a conta.")
-    if conta["titular"] and not chaves_pix.nome_no_codigo(conta["titular"], 25):
-        erros.append(f"Campanha '{cid}': 'infinitepay.titular' precisa ter letras.")
+            erros.append(f"Campanha '{cid}' está marcada como exemplo, mas o PIX automático está ligado. "
+                         "Se a campanha é real, apague a linha \"exemplo\": true. Se é só exemplo, desligue o PIX automático.")
+    elif not comum:
+        erros.append(f"Campanha '{cid}': falta dizer como doar. Ligue o PIX automático (bloco 'mercadopago', com \"ligado\": true) "
+                     "ou preencha o bloco 'pix' (chave, titular e cidade).")
 
 
 def conferir_pix(c, cid):
@@ -2111,13 +2171,14 @@ def conferir_formatos(site, campanhas):
     for campo in ("whatsapp", "meta_pixel"):   # só números: sem aspas também serve
         if isinstance(site.get(campo), int) and not isinstance(site[campo], bool):
             site[campo] = str(site[campo])
-    conferir_formato(site, FORMATO_SITE, "Bloco 'site'")
+    if conferir_formato(site, FORMATO_SITE, "Bloco 'site'"):
+        conferir_formato(site.get("pagamentos") or {}, FORMATO_PAGAMENTOS, "Bloco 'site', pagamentos")
     for n, c in enumerate(campanhas, 1):
         onde = f"Campanha '{c['id']}'" if isinstance(c.get("id"), str) else f"Campanha nº {n}"
         if not conferir_formato(c, FORMATO_CAMPANHA, onde):
             continue
         conferir_formato(c.get("pix") or {}, FORMATO_PIX, f"{onde}, pix")
-        conferir_formato(c.get("infinitepay") or {}, FORMATO_INFINITEPAY, f"{onde}, infinitepay")
+        conferir_formato(c.get("mercadopago") or {}, FORMATO_MERCADOPAGO, f"{onde}, mercadopago")
         conferir_formato(c.get("anuncio") or {}, FORMATO_ANUNCIO, f"{onde}, anuncio")
         for i, gasto in enumerate(c.get("uso_do_dinheiro") or [], 1):
             conferir_formato(gasto, FORMATO_GASTO, f"{onde}, uso_do_dinheiro nº {i}")
@@ -2145,8 +2206,9 @@ def conferir(dados):
     elif any(v < minimo for v in site.get("valores_sugeridos") or VALORES_PADRAO):
         avisos.append("Alguns 'valores_sugeridos' estão abaixo da doação mínima e não aparecem no site.")
     conferir_enderecos(site, campanhas)
+    conferir_pagamentos(site)
     conferir_foto("img/icone.svg", "Ícone do site")
-    if site.get("meta_pixel") and not re.fullmatch(r"\d{6,20}", site["meta_pixel"].strip()):
+    if site.get("meta_pixel") and not re.fullmatch(r"[0-9]{6,20}", site["meta_pixel"].strip()):
         erros.append("'site.meta_pixel' deve ter só os números do Pixel (Gerenciador de Eventos da Meta).")
     if site.get("meta_pixel") and not (site.get("responsavel") or "").strip():
         avisos.append("O Pixel da Meta está ligado e 'site.responsavel' está vazio. A LGPD (art. 9º) pede o nome de "
@@ -2179,7 +2241,7 @@ def conferir(dados):
         if status not in ("aberta", "encerrada"):
             erros.append(f"Campanha '{cid}': status deve ser 'aberta' ou 'encerrada'.")
         if status == "aberta":
-            conferir_doacao(c, cid)
+            conferir_doacao(c, cid, site)
         conferir_foto(c.get("capa"), f"Campanha '{cid}'")
         conferir_anuncio(c, cid)
         if c.get("exemplo"):
@@ -2204,21 +2266,22 @@ def conferir_dependencias():
 # ---------------------------------------------------------------- trava: para onde vai o dinheiro
 
 # Nome, onde o dinheiro cai e de quem é a conta, como ficam em dados/chaves-pix-conferidas.json.
-DESTINOS = [("PIX", "chave", "titular"), ("InfinitePay", "infinitepay", "infinitepay_titular")]
+DESTINOS = [("PIX", "chave", "titular"), ("PIX automático", "automatico", "automatico_titular")]
 
 
-def chaves_publicadas(campanhas):
-    """Para onde vai o dinheiro de cada vaquinha: id -> chave PIX, InfiniteTag e titulares (só campanhas abertas e
-    de verdade)."""
+def chaves_publicadas(site, campanhas):
+    """Para onde vai o dinheiro de cada vaquinha: id -> chave PIX, conta do PIX automático e titulares (só campanhas
+    abertas e de verdade)."""
     publicadas = {}
     for c in campanhas:
-        if c.get("status", "aberta") != "aberta" or c.get("exemplo"):
+        if not esta_aberta(c) or c.get("exemplo"):
             continue
         publicadas[c["id"]] = destino = {}
-        if "pix" in formas(c):
+        if tem_chave(c):
             destino.update(chave=c["pix"]["chave"], titular=c["pix"]["titular"].strip())
-        if "infinitepay" in formas(c):
-            destino.update(infinitepay=c["infinitepay"]["tag"], infinitepay_titular=c["infinitepay"]["titular"])
+        if automatica(c):
+            p = site["pagamentos"]
+            destino.update(automatico=f"conta {p['conta']} do Mercado Pago, em {p['servidor']}", automatico_titular=p["titular"])
     return publicadas
 
 
@@ -2227,7 +2290,7 @@ def destinos(publicada):
     return [(nome, publicada[onde], publicada.get(quem)) for nome, onde, quem in DESTINOS if publicada.get(onde)]
 
 
-def conferir_trava(campanhas, confirmar):
+def conferir_trava(site, campanhas, confirmar):
     """Conta nova ou trocada não vai para o site sem alguém conferir.
     É a defesa contra o golpe mais comum: trocar a chave PIX sem ninguém notar."""
     try:
@@ -2237,10 +2300,10 @@ def conferir_trava(campanhas, confirmar):
     except FileNotFoundError:
         conferidas = {}
     except (ValueError, KeyError, TypeError):
-        erros.append(f"dados/{TRAVA_PIX.name} está com defeito. Confira as chaves PIX no app do banco e as InfiniteTags "
-                     "com quem recebe, apague esse arquivo e rode: python gerar.py --confirmar-pix")
+        erros.append(f"dados/{TRAVA_PIX.name} está com defeito. Confira as chaves PIX no app do banco e a conta do PIX "
+                     "automático com quem recebe, apague esse arquivo e rode: python gerar.py --confirmar-pix")
         return
-    publicadas = chaves_publicadas(campanhas)
+    publicadas = chaves_publicadas(site, campanhas)
     pendentes = []
     for cid, atual in publicadas.items():
         antes = {nome: (onde, quem) for nome, onde, quem in destinos(conferidas.get(cid) or {})}
@@ -2258,7 +2321,7 @@ def conferir_trava(campanhas, confirmar):
         if any(nome == "PIX" for _, nome, _, _ in pendentes):
             como_testar.append("faça um PIX de R$ 0,01 para cada chave acima e veja se o app do banco mostra o mesmo nome")
         if any(nome != "PIX" for _, nome, _, _ in pendentes):
-            como_testar.append("peça a quem recebe para ver no app da InfinitePay se a InfiniteTag é a dela")
+            como_testar.append(f"abra {servidor(site)} e confirme com quem recebe se a conta que aparece é a dela")
         erros.append("Se não foi você que mudou, PARE: alguém pode ter mexido no arquivo para desviar as doações. "
                      "Se pediram a troca por mensagem, ligue para a pessoa antes: pode ser um WhatsApp clonado. "
                      f"Se está tudo certo, {'; '.join(como_testar)}. Depois rode: python gerar.py --confirmar-pix")
@@ -2267,7 +2330,7 @@ def conferir_trava(campanhas, confirmar):
         conferidas[cid] = {**publicadas[cid], "conferida_em": hoje().isoformat()}
         print(f"Conta marcada como conferida em '{cid}' ({nome}): {onde} ({quem})")
     TRAVA_PIX.write_text(json.dumps({
-        "sobre": "Chaves PIX e contas da InfinitePay já conferidas. Feito por gerar.py --confirmar-pix: não edite à mão.",
+        "sobre": "Chaves PIX e contas do PIX automático já conferidas. Feito por gerar.py --confirmar-pix: não edite à mão.",
         "campanhas": conferidas,
     }, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
@@ -2282,7 +2345,7 @@ def cabecalhos_http(site):
     linhas = [
         "# Cabeçalhos de segurança. Feito por gerar.py: não edite à mão.",
         "/*",
-        f"  Content-Security-Policy: {politica(site, cabecalho=True, com_infinitepay='infinitepay' in FORMAS)}",
+        f"  Content-Security-Policy: {politica(site, cabecalho=True, com_servidor='auto' in FORMAS)}",
         f"  Strict-Transport-Security: {hsts}",
         "  X-Content-Type-Options: nosniff",
         "  X-Frame-Options: DENY",
@@ -2304,7 +2367,7 @@ def cabecalhos_http(site):
         "  Cross-Origin-Resource-Policy: same-origin",
         "  Content-Security-Policy: sandbox",
         "",
-        "# O painel é o único que conversa com o GitHub, e o navegador não guarda cópia dele.",
+        "# Só o painel conversa com o GitHub, e o navegador não guarda cópia dele.",
         f"/{PASTA_DO_PAINEL}/*",
         "  ! Content-Security-Policy",
         f"  Content-Security-Policy: {politica(site, cabecalho=True, do_painel=True)}",
@@ -2353,6 +2416,13 @@ def security_txt(site):
     if endereco_oficial(site):
         linhas.append(f"Canonical: {endereco_oficial(site)}.well-known/security.txt")
     return "\n".join(linhas) + "\n"
+
+
+def doacoes_json(site, campanhas):
+    """O servidor de pagamentos lê esta lista antes de fazer cada PIX: para vaquinha que não está nela, ele não faz. O
+    mínimo vai em centavos."""
+    abertas = {c["id"]: c["titulo"].strip() for c in campanhas if ao_vivo(c)}
+    return json.dumps({"minimo": round(valor_minimo(site) * 100), "abertas": abertas}, ensure_ascii=False) + "\n"
 
 
 def imagens_do_site(site, campanhas):
@@ -2414,6 +2484,7 @@ def montar_publicar(site, campanhas):
     gravar("privacidade.html", pagina_privacidade(site))
     gravar("404.html", pagina_404(site))
     gravar(f"{PASTA_DO_PAINEL}/index.html", pagina_painel(site))
+    gravar("doacoes.json", doacoes_json(site, campanhas))
     gravar("_headers", cabecalhos_http(site))
     gravar("robots.txt", robots_txt(site))
     if endereco_oficial(site):
@@ -2446,7 +2517,7 @@ def main(argv=None):
     conferir(dados)
     conferir_dependencias()
     if not erros:
-        conferir_trava(dados.get("campanhas") or [], "--confirmar-pix" in argv)
+        conferir_trava(dados["site"], dados.get("campanhas") or [], "--confirmar-pix" in argv)
     if erros:
         print("Nada foi gerado. Corrija primeiro:")
         for m in erros:
@@ -2462,7 +2533,7 @@ def main(argv=None):
     site = dados["site"]
     campanhas = dados.get("campanhas") or []
     FORMAS.clear()
-    FORMAS.update(formas_do_site(campanhas))
+    FORMAS.update(formas_do_site(site, campanhas))
 
     refeitas = preparar_anuncios(site, campanhas, sem_imagens="--sem-imagens" in argv,
                                  refazer="--refazer-imagens" in argv, so_previa="--so-previa" in argv)
@@ -2471,7 +2542,7 @@ def main(argv=None):
 
     print(f"Pronto: o site está em publicar/ ({len(campanhas)} campanha(s), {quantos} arquivos). "
           "Só essa pasta vai para o ar.")
-    for cid, publicada in chaves_publicadas(campanhas).items():
+    for cid, publicada in chaves_publicadas(site, campanhas).items():
         for nome, onde, quem in destinos(publicada):
             print(f"  {nome} de '{cid}': {onde} ({quem})")
     canais = [c["url"] for c in contatos(site) if c["url"]] + [site["email"]] * bool(site.get("email"))
